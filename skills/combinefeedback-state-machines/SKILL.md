@@ -1,6 +1,6 @@
 ---
 name: combinefeedback-state-machines
-description: Use whenever building, changing, or reviewing app logic that uses the CombineFeedback library, in Swift (iOS) or Kotlin (Android, `core/feedback`).
+description: Use whenever building, changing, or reviewing app logic that uses the CombineFeedback library.
 metadata:
   short-description: Build with CombineFeedback.
 ---
@@ -8,24 +8,17 @@ metadata:
 # CombineFeedback State Machines
 
 Use this skill when designing or refining application logic built with the
-CombineFeedback library. It exists for Swift (iOS) and for its Kotlin port
-(Android). Focus on modeling state machines: state boundaries, events, reducers,
+CombineFeedback library. Focus on modeling state machines: state boundaries, events, reducers,
 feedback lifecycles, and reusable child machines.
 
 This skill is for agents helping library consumers. Do not assume access to the
 CombineFeedback source repository. Respect the user's app architecture, existing
 agent instructions, and any state machines already defined in the app.
 
-## Load The Platform Reference
+## Load The Code Reference
 
-This file explains each concept once, in language-neutral prose. Code lives in
-reference files. Load only the file for the platform you work on:
-
-- Swift (iOS): `references/swift.md`
-- Kotlin (Android): `references/kotlin.md`, and `references/translation.md` when
-  you port a Swift machine to Kotlin or review a port.
-
-The reference files use the same headings as this file.
+This file explains each concept in prose. The Swift code for each concept is in
+`references/swift.md`, under the same headings as this file.
 
 ## Scope
 
@@ -57,20 +50,19 @@ version, docs, or source if available. For design sketches, use current
 CombineFeedback vocabulary but keep snippets conceptual when version details are
 uncertain.
 
-Primitives to expect. The Kotlin name is the Swift name with a lowercase first
-letter, except where the table says otherwise.
+Primitives to expect:
 
-| Concept | Swift | Kotlin |
-|---|---|---|
-| Composes reducers and feedbacks into a behavior | `StateMachine` | `StateMachine`, built with `machine { }` |
-| Pure state transition | `Reducer` | `reduce { }` |
-| Latest/cancellable effect from derived state | `OnChange` | `onChange` |
-| Latest effect from one event type | `OnEvent` | `onEvent<Event.X>` |
-| Fire-and-forget work that emits no events, inline or async | `SideEffect`, `SideEffect(synchronous:)` | `sideEffect`, `sideEffectAsync` |
-| Work that starts once, when the store starts | `OnStoreStart` | `onStoreStart` |
-| Advanced stream or cancellation behavior | `Feedback.custom` | none: not supported yet (see `references/translation.md`) |
-| Child machine routed through the parent | `Scope` | `scope` |
-| Child machine for an optional child state | `IfLet` | none: not supported yet (see `references/translation.md`) |
+| Concept | Primitive |
+|---|---|
+| Composes reducers and feedbacks into a behavior | `StateMachine` |
+| Pure state transition | `Reducer` |
+| Latest/cancellable effect from derived state | `OnChange` |
+| Latest effect from one event type | `OnEvent` |
+| Fire-and-forget work that emits no events, inline or async | `SideEffect`, `SideEffect(synchronous:)` |
+| Work that starts once, when the store starts | `OnStoreStart` |
+| Advanced stream or cancellation behavior | `Feedback.custom` |
+| Child machine routed through the parent | `Scope` |
+| Child machine for an optional child state | `IfLet` |
 
 Concepts:
 
@@ -216,12 +208,12 @@ What follows from it:
   invocations. Work that must finish after the store goes away (a final stop
   command) belongs in a synchronous effect that starts its own task.
 
-The platform reference shows which forms are synchronous.
+`references/swift.md` shows which forms are synchronous.
 
 ## Canonical Concept: Fetch
 
-Use `Fetch` as the canonical reusable lifecycle example. Its full code is in the
-platform reference. In Swift it is conceptual pseudo-code, not a drop-in generic
+Use `Fetch` as the canonical reusable lifecycle example. Its full code is in
+`references/swift.md`. It is conceptual pseudo-code, not a drop-in generic
 implementation.
 
 `Fetch<Success, Params>` has:

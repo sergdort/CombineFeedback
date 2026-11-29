@@ -1,6 +1,6 @@
 ---
 name: combinefeedback-state-machine-testing
-description: Use whenever writing, changing, or reviewing tests for app logic built with the CombineFeedback library, in Swift (iOS) or Kotlin (Android, `core/feedback-test`). For designing or refactoring the machines themselves, use the combinefeedback-state-machines skill instead.
+description: Use whenever writing, changing, or reviewing tests for app logic built with the CombineFeedback library. For designing or refactoring the machines themselves, use the combinefeedback-state-machines skill instead.
 metadata:
   short-description: Test CombineFeedback state machines.
 ---
@@ -12,22 +12,15 @@ invariant contract and arrives at the states a user would observe, with
 dependencies replaced by test doubles.
 
 This skill is for agents helping library consumers; do not assume access to the
-CombineFeedback source repository. It covers Swift (iOS) and its Kotlin port
-(Android).
+CombineFeedback source repository.
 
 If the work is about modeling state, events, reducers, or feedback lifecycles —
 not verifying them — defer to the companion skill `combinefeedback-state-machines`.
 
-## Load The Platform Reference
+## Load The Code Reference
 
-This file explains each concept once, in language-neutral prose. Code lives in
-reference files. Load only the file for the platform you work on:
-
-- Swift (iOS): `references/swift.md`
-- Kotlin (Android): `references/kotlin.md`. To port a Swift test or machine, also read
-  [`translation.md`](../combinefeedback-state-machines/references/translation.md).
-
-The reference files use the same headings as this file.
+This file explains each concept in prose. The Swift code for each concept is in
+`references/swift.md`, under the same headings as this file.
 
 ## Core Stance: Test The Destination, Not The Journey
 
@@ -57,16 +50,15 @@ setup under this skill — both are out of scope.
 CombineFeedback APIs may vary by installed version. Before producing
 compile-ready tests in a consumer app, confirm the testing facility is available
 and inspect its surface. The destination-testing API ships separately from the
-library, so the test target must depend on it (Swift: the `CombineFeedbackTest`
-product. Kotlin: the `:core:feedback-test` module).
+library, so the test target must depend on it (the `CombineFeedbackTest`
+product).
 
 Primitives to expect:
 
 - `TestStore`: wraps the real `Store` and feedback loop.
 - `send`: drives the loop exactly as production would.
 - `wait`: suspends until a state predicate holds. The default timeout is short
-  (about 100 ms) and the failure is reported at the call site. Swift measures the
-  timeout in real time. Kotlin measures it in virtual time.
+  (about 100 ms, real time) and the failure is reported at the call site.
 - `state`: the current state.
 - The reducer can be exposed as a property, so a test can call it directly and
   synchronously.
@@ -129,17 +121,11 @@ stay invisible and refactorable.
 
 ### Time
 
-For debounce, throttle, and polling, the test must control time. The platforms
-differ:
-
-- **Swift:** `TestStore` is clock-agnostic. The machine takes a scheduler or clock
-  as a dependency. In the test, supply a controllable one and advance it **before**
-  you await. A `wait` suspends the test, so an `advance` written after it never
-  runs and the wait times out.
-- **Kotlin:** `runTest` gives virtual time. `delay` in an effect and the timeout of
-  `wait` use the same virtual clock, and `wait` advances it. The machine needs no
-  injected clock. An effect whose delay is longer than the `wait` timeout needs a
-  longer timeout.
+For debounce, throttle, and polling, the test must control time.
+`TestStore` is clock-agnostic. The machine takes a scheduler or clock
+as a dependency. In the test, supply a controllable one and advance it **before**
+you await. A `wait` suspends the test, so an `advance` written after it never
+runs and the wait times out.
 
 ## What To Test
 
@@ -211,8 +197,8 @@ save: succeeds; assert called with the loaded movies.
 
 ### Time Control
 
-State whether the machine needs a test scheduler/clock (Swift) or virtual time
-(Kotlin), and where it is injected or advanced.
+State whether the machine needs a test scheduler or clock, and where it is
+injected or advanced.
 
 ### Open Verification Questions
 
@@ -226,7 +212,6 @@ Ask only questions that change what is asserted, such as:
 
 - `sleep`/`wait(for:)`-style fixed delays instead of `wait { ... }` on the store.
 - Using a long timeout to paper over a stuck machine — fix the wiring, not the
-  budget. (A Kotlin effect with a real long `delay` is the exception: the extra
-  timeout is virtual time.)
+  budget.
 - Treating a green Tier 1 reducer test as proof the feature works — feedback
   wiring stays unverified until a Tier 2 test exercises it.
