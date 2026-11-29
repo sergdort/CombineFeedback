@@ -1,19 +1,31 @@
 ---
 name: combinefeedback-state-machines
-description: Use whenever building, changing, or reviewing app logic that uses the CombineFeedback Swift library.
+description: Use whenever building, changing, or reviewing app logic that uses the CombineFeedback library, in Swift (iOS) or Kotlin (Android, `core/feedback`).
 metadata:
   short-description: Build with CombineFeedback.
 ---
 
 # CombineFeedback State Machines
 
-Use this skill when designing or refining application logic built with the Swift
-CombineFeedback library. Focus on modeling state machines: state boundaries,
-events, reducers, feedback lifecycles, and reusable child machines.
+Use this skill when designing or refining application logic built with the
+CombineFeedback library. It exists for Swift (iOS) and for its Kotlin port
+(Android). Focus on modeling state machines: state boundaries, events, reducers,
+feedback lifecycles, and reusable child machines.
 
 This skill is for agents helping library consumers. Do not assume access to the
 CombineFeedback source repository. Respect the user's app architecture, existing
 agent instructions, and any state machines already defined in the app.
+
+## Load The Platform Reference
+
+This file explains each concept once, in language-neutral prose. Code lives in
+reference files. Load only the file for the platform you work on:
+
+- Swift (iOS): `references/swift.md`
+- Kotlin (Android): `references/kotlin.md`, and `references/translation.md` when
+  you port a Swift machine to Kotlin or review a port.
+
+The reference files use the same headings as this file.
 
 ## Scope
 
@@ -27,7 +39,7 @@ Use this skill for:
 
 Do not use this skill for:
 
-- SwiftUI/store binding guidance.
+- UI binding guidance (SwiftUI or Compose).
 - Testing strategy or test-store patterns (use the companion skill
   `combinefeedback-state-machine-testing`).
 - Generic finite-state-machine theory unrelated to CombineFeedback.
@@ -40,25 +52,32 @@ CombineFeedback's model.
 ## Verify Before Compile-Ready Code
 
 CombineFeedback APIs may vary by installed version. Before producing
-compile-ready code in a consumer app, inspect the local package version, docs, or
-source if available. For design sketches, use current CombineFeedback vocabulary
-but keep snippets conceptual when version details are uncertain.
+compile-ready code in a consumer app, inspect the local package or module
+version, docs, or source if available. For design sketches, use current
+CombineFeedback vocabulary but keep snippets conceptual when version details are
+uncertain.
 
-Current primitives to expect:
+Primitives to expect. The Kotlin name is the Swift name with a lowercase first
+letter, except where the table says otherwise.
 
-- `StateMachine`: composes reducers and feedbacks into a behavior.
-- `State`: the single source of truth for the machine.
-- `Event`: external inputs and feedback-produced occurrences.
-- `Reducer`: pure state transition logic, usually `(inout State, Event) -> Void`.
-- `Feedback`: observes state/event streams and emits events.
-- `OnChange`: runs latest/cancellable effects from changes in derived state.
-- `OnEvent`: runs latest effects from a specific event stream.
-- `SideEffect`: fire-and-forget async work that does not emit events.
-- `Feedback.custom`: escape hatch for advanced stream or cancellation behavior.
-- `Scope` and `IfLet`: compose child machines into parent machines.
+| Concept | Swift | Kotlin |
+|---|---|---|
+| Composes reducers and feedbacks into a behavior | `StateMachine` | `StateMachine`, built with `machine { }` |
+| Pure state transition | `Reducer` | `reduce { }` |
+| Latest/cancellable effect from derived state | `OnChange` | `onChange` |
+| Latest effect from one event type | `OnEvent` | `onEvent<Event.X>` |
+| Fire-and-forget work that emits no events, inline or async | `SideEffect`, `SideEffect(synchronous:)` | `sideEffect`, `sideEffectAsync` |
+| Work that starts once, when the store starts | `OnStoreStart` | `onStoreStart` |
+| Advanced stream or cancellation behavior | `Feedback.custom` | none: not supported yet (see `references/translation.md`) |
+| Child machine routed through the parent | `Scope` | `scope` |
+| Child machine for an optional child state | `IfLet` | none: not supported yet (see `references/translation.md`) |
 
-In CombineFeedback, reducers mutate state only; feedbacks observe state/events
-and emit events back into the loop.
+Concepts:
+
+- `State` is the single source of truth for the machine.
+- `Event` is an external input or an occurrence a feedback produces.
+- A reducer is pure. It changes state and does nothing else.
+- A feedback observes state and events and emits events back into the loop.
 
 ## Design Workflow
 
@@ -66,8 +85,8 @@ When asked to design or improve a CombineFeedback machine, work in this order:
 
 1. Identify the behavior boundary.
 2. Separate recurring lifecycle behavior from feature-specific policy.
-3. Choose `State` shape using enums for exclusive modes and structs for
-   orthogonal facts.
+3. Choose `State` shape using sum types for exclusive modes and product types
+   for orthogonal facts.
 4. Name public `Event` cases for user intent, external input, and effect results.
 5. Put all state transitions in reducers.
 6. Decide which feedback primitive owns each effect lifecycle.
@@ -101,42 +120,19 @@ Examples:
 
 ### Make Impossible States Unrepresentable
 
-Use sum types for mutually exclusive lifecycle modes:
-
-```swift
-enum State {
-  case idle
-  case fetching(Params)
-  case success(Success)
-  case failure(ErrorState)
-}
-```
+Use sum types for mutually exclusive lifecycle modes: `idle`, `fetching(params)`,
+`success(value)`, `failure(error)`.
 
 Avoid modeling one lifecycle as independent `isLoading`, `value?`, `error?`, and
 `request?` fields. Those combinations create invalid states the reducer must
 defend manually.
 
-Use product types for facts that can coexist:
-
-```swift
-struct State {
-  var query: String
-  var selectedFilter: Filter
-  var results: Fetch<SearchResults, SearchRequest>.State
-}
-```
+Use product types for facts that can coexist, such as a query, a selected filter,
+and a fetch lifecycle state.
 
 Do not store values that can be derived from state. Derive request state from the
-mode that owns it:
-
-```swift
-extension Fetch.State {
-  var request: Params? {
-    guard case let .fetching(params) = self else { return nil }
-    return params
-  }
-}
-```
+mode that owns it: `request` is the params when the mode is `fetching`, and
+nothing in every other mode.
 
 ### Prefer Reusable Machines For Recurring Lifecycle Behavior
 
@@ -154,34 +150,14 @@ machine if its public API would leak parent-specific concepts or create more glu
 than clarity.
 
 Reusable child machines should own their lifecycle policy and the effect needed
-to fulfill it. Inject dependencies through the machine initializer:
-
-```swift
-struct Fetch<Success, Params>: StateMachine {
-  let fetch: (Params) async throws -> Success
-}
-```
-
-The parent supplies concrete services when composing the child.
+to fulfill it. Inject dependencies through the machine constructor. The parent
+supplies concrete services when composing the child.
 
 ### Compose Child Machines Explicitly
 
 When a parent owns a reusable child machine, expose child state and child events
-explicitly so `Scope` can route them:
-
-```swift
-struct MoviesScreen: StateMachine {
-  struct State {
-    var movies: Fetch<MoviePage, Page>.State
-    var selectedMovieID: Movie.ID?
-  }
-
-  enum Event {
-    case movies(Fetch<MoviePage, Page>.Event)
-    case movieTapped(Movie.ID)
-  }
-}
-```
+explicitly so `Scope` can route them. The parent state holds the child state. The
+parent event has one case that wraps the child event.
 
 Parent-specific events can still translate into child events when that is the
 clearest domain API, but do not manually duplicate child lifecycle state in the
@@ -196,7 +172,10 @@ Use this decision rule:
 - `OnEvent`: direct reaction to an event stream. Good for external triggers when
   no durable lifecycle state needs to own cancellation.
 - `SideEffect`: fire-and-forget work that cannot emit events, such as analytics
-  or logging.
+  or logging. The synchronous form runs inline in the drain; the async form starts
+  a task per event.
+- `OnStoreStart`: a stream that starts once when the store starts, such as an
+  observation of an outside source. It does not restart when the state changes.
 - `Feedback.custom`: advanced stream coordination not expressible with
   `OnChange`, `OnEvent`, or `SideEffect`.
 
@@ -204,69 +183,65 @@ Prefer `OnChange` for effect lifecycles that are part of the state machine's
 meaning. Prefer `OnEvent` only when modeling the effect as durable state would be
 artificial.
 
+## Execution Order
+
+Know when an effect runs before you rely on its order. Observers see only states
+after reduction, so the store never shows a half-applied event. The order question is
+about effects and the outside world:
+
+- A `send` to an idle store reduces the event, then runs its synchronous effects, before
+  `send` returns. The store does not move work to another thread: it drains on the
+  thread that sends.
+- A `send` made while the store drains (from an effect, or from a callback that an
+  effect triggered) is queued. It is reduced after the current event, not nested inside
+  it, and that inner `send` returns before its event is reduced.
+- Synchronous effect forms run inline in the drain. Suspending (`async`) and stream
+  forms start a task, so their result event arrives later, after other events may have
+  changed the state.
+
+What follows from it:
+
+- Use a synchronous effect when an outside command must happen in the same turn as the
+  transition (start or stop a player, finish a queue). Use a suspending effect only for
+  work that really waits (network, disk, synthesis).
+- Give each suspending request an identity, and make the reducer drop a result whose
+  identity is not current. Cancellation alone is not enough when the source can emit
+  after cancellation.
+- When a command reports back through a callback, model the wait as a state
+  (`starting`, `stopping`) and leave it on the callback's event. Code after the command
+  must not read the state and expect the callback to have run.
+- Send from the thread that the effects' dependencies need. The store does not hop to
+  it for you.
+- Store teardown cancels the effects the store runs, including async `SideEffect`
+  invocations. Work that must finish after the store goes away (a final stop
+  command) belongs in a synchronous effect that starts its own task.
+
+The platform reference shows which forms are synchronous.
+
 ## Canonical Concept: Fetch
 
-Use `Fetch` as the canonical reusable lifecycle example. This is conceptual
-Swift-like pseudo-code, not a drop-in generic implementation.
+Use `Fetch` as the canonical reusable lifecycle example. Its full code is in the
+platform reference. In Swift it is conceptual pseudo-code, not a drop-in generic
+implementation.
 
-```swift
-struct Fetch<Success, Params>: StateMachine where Params: Equatable {
-  let fetch: (Params) async throws -> Success
+`Fetch<Success, Params>` has:
 
-  enum State {
-    case idle
-    case fetching(Params)
-    case success(Success)
-    case failure(ErrorState)
-
-    var request: Params? {
-      guard case let .fetching(params) = self else { return nil }
-      return params
-    }
-  }
-
-  enum Event {
-    case fetch(Params)
-    case cancel
-    case response(Result<Success, ErrorState>)
-  }
-
-  var body: some StateMachine<State, Event> {
-    Reducer { state, event in
-      switch event {
-      case let .fetch(params):
-        state = .fetching(params)
-
-      case .cancel:
-        state = .idle
-
-      case let .response(.success(value)):
-        state = .success(value)
-
-      case let .response(.failure(error)):
-        state = .failure(error)
-      }
-    }
-
-    OnChange(of: \.request) { params in
-      do {
-        return .response(.success(try await fetch(params)))
-      } catch {
-        return .response(.failure(ErrorState(error)))
-      }
-    }
-  }
-}
-```
+- State: `idle`, `fetching(params)`, `success(value)`, `failure(error)`.
+- Events: `fetch(params)`, `cancel`, and the effect result (success or failure).
+- Dependency: a `fetch` function from params to a value, injected through the
+  constructor.
+- Reducer: each event moves the state to the matching mode.
+- Feedback: `OnChange` on the derived `request`. It runs the `fetch` function and
+  emits the result event.
 
 Important modeling points:
 
-- `.fetch(params)` is still an event. Events express public intent.
-- `.fetching(params)` is lifecycle state. State owns whether work should exist.
+- `fetch(params)` is still an event. Events express public intent.
+- `fetching(params)` is lifecycle state. State owns whether work should exist.
 - `request` is derived, not stored separately.
 - `OnChange` gives latest/cancellation behavior when `request` changes or becomes
-  `nil`.
-- `.cancel` cancels by moving state to a mode whose derived request is `nil`.
+  empty.
+- `cancel` cancels by moving state to a mode whose derived request is empty.
 - Stale response handling can be added with request identity if the local effect
   source is non-cooperative or can emit after cancellation, but do not make that
   complexity the default V1 pattern.
@@ -343,7 +318,7 @@ Ask only questions that affect the state machine boundary or lifecycle, such as:
 Avoid warnings that the API already prevents. Focus on traps the type system and
 library cannot fully prevent:
 
-- Boolean/optional soup for a lifecycle that should be an enum.
+- Boolean/optional soup for a lifecycle that should be a sum type.
 - Stored request flags that duplicate derived state.
 - `OnEvent` for work that must cancel when state leaves a mode.
 - Reusable machines that leak parent-specific policy.
