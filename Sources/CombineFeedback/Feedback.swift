@@ -150,21 +150,40 @@ public struct OnChange<State, Event, Value>: StateMachine {
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) -> Effect
   ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
-    self.feedback = Feedback.custom { input, output in
-      input.changes(of: projection)
-        .flatMapLatest { effect($0).enqueue(to: output) }
-    }
+    self.init(of: projection, laned: { value, _ in effect(value) })
   }
 
   public init<Effect: Publisher>(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) -> Effect
   ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
+    self.init(of: projection, laned: { value, _ in effect(value) })
+  }
+
+  /// Builds the feedback for effects that take part in an `EffectLane`. The lane is made
+  /// each time the feedback starts, so two stores that share one machine value never
+  /// wait for each other.
+  private init<Effect: Publisher>(
+    of projection: @escaping (State) -> Value,
+    laned effect: @escaping (Value, EffectLane) -> Effect
+  ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
     self.feedback = Feedback.custom { input, output in
-      input.changes(of: projection)
+      let lane = EffectLane()
+      return input.changes(of: projection)
+        .flatMapLatest { effect($0, lane).enqueue(to: output) }
+    }
+  }
+
+  private init<Effect: Publisher>(
+    of projection: @escaping (State) -> Value?,
+    laned effect: @escaping (Value, EffectLane) -> Effect
+  ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
+    self.feedback = Feedback.custom { input, output in
+      let lane = EffectLane()
+      return input.changes(of: projection)
         .flatMapLatest { value -> AnyPublisher<Never, Never> in
           guard let value else { return Empty().eraseToAnyPublisher() }
-          return effect(value).enqueue(to: output).eraseToAnyPublisher()
+          return effect(value, lane).enqueue(to: output).eraseToAnyPublisher()
         }
     }
   }
@@ -187,44 +206,67 @@ public struct OnChange<State, Event, Value>: StateMachine {
     }
   }
 
+  /// Runs an async effect each time the projected value changes.
+  ///
+  /// On a new value, the previous effect is cancelled, and its output is dropped. The new
+  /// effect's work starts only after the previous effect has ended. Task cancellation is
+  /// cooperative, so an effect that ignores it delays the next one until it returns.
+  /// Neither the cancel nor the wait blocks a thread or the store.
+  /// If the value changes again during the wait, the waiting effect never starts.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) async -> Event
   ) where Value: Equatable {
-    self.init(of: projection) { value in
-      TaskPublisher { await effect(value) }
-    }
+    self.init(of: projection, laned: { value, lane in
+      TaskPublisher(lane: lane) { await effect(value) }
+    })
   }
 
+  /// Runs an async effect each time the projected value changes to a non-`nil` value.
+  /// A `nil` value cancels the running effect and starts none.
+  ///
+  /// The previous effect is cancelled on every change, and a new effect starts only after
+  /// the previous one has ended. Task cancellation is cooperative, so an effect that ignores it
+  /// delays the next one until it returns.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) async -> Event
   ) where Value: Equatable {
-    self.init(of: projection) { value in
-      TaskPublisher { await effect(value) }
-    }
+    self.init(of: projection, laned: { value, lane in
+      TaskPublisher(lane: lane) { await effect(value) }
+    })
   }
 
+  /// Iterates an `AsyncSequence` each time the projected value changes.
+  ///
+  /// On a new value, the previous iteration is cancelled, and its elements are dropped.
+  /// The new iteration starts only after the previous iteration has ended. The `effect`
+  /// closure itself runs when the value changes, so it must create the sequence without
+  /// side effects. Do the work during iteration.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) -> S
   ) where Value: Equatable, S.Element == Event, S.Failure == Never {
-    self.init(of: projection) { value in
-      AsyncSequencePublisher(effect(value))
-    }
+    self.init(of: projection, laned: { value, lane in
+      AsyncSequencePublisher(effect(value), lane: lane)
+    })
   }
 
+  /// Iterates an `AsyncSequence` each time the projected value changes to a non-`nil` value.
+  /// A `nil` value cancels the running iteration and starts none.
+  ///
+  /// The new iteration starts only after the previous one has ended.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) -> S
   ) where Value: Equatable, S.Element == Event, S.Failure == Never {
-    self.init(of: projection) { value in
-      AsyncSequencePublisher(effect(value))
-    }
+    self.init(of: projection, laned: { value, lane in
+      AsyncSequencePublisher(effect(value), lane: lane)
+    })
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {
@@ -241,10 +283,20 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) -> Effect
   ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
+    self.init(eventCasePath, laned: { payload, _ in effect(payload) })
+  }
+
+  /// Builds the feedback for effects that take part in an `EffectLane`. See the same
+  /// initializer on `OnChange` for why the lane is made when the feedback starts.
+  private init<Effect: Publisher>(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    laned effect: @escaping (Payload, EffectLane) -> Effect
+  ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
     self.feedback = Feedback.custom { input, output in
-      input.events
+      let lane = EffectLane()
+      return input.events
         .compactMap { $0[case: eventCasePath] }
-        .flatMapLatest { effect($0).enqueue(to: output) }
+        .flatMapLatest { effect($0, lane).enqueue(to: output) }
     }
   }
 
@@ -271,34 +323,51 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
     self.init(eventCasePath) { _ in effect() }
   }
 
+  /// Runs an async effect for each matching event.
+  ///
+  /// On a new matching event, the previous effect is cancelled, and its output is dropped.
+  /// The new effect starts only after the previous effect has ended. Task cancellation is
+  /// cooperative, so an effect that ignores it delays the next one until it returns.
+  /// Neither the cancel nor the wait blocks a thread or the store. If another matching
+  /// event arrives during the wait, the waiting effect never starts. Events that do not
+  /// match the case path do not cancel anything.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) async -> Event
   ) where Event: CasePathable {
-    self.init(eventCasePath) { payload in
-      TaskPublisher { await effect(payload) }
-    }
+    self.init(eventCasePath, laned: { payload, lane in
+      TaskPublisher(lane: lane) { await effect(payload) }
+    })
   }
 
+  /// Runs an async effect for each matching event that has no payload.
+  /// The contract is the same as for the payload overload: the new effect starts only
+  /// after the previous one has ended.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Void>,
     _ effect: @escaping () async -> Event
   ) where Event: CasePathable, Payload == Void {
-    self.init(eventCasePath) { _ in
-      TaskPublisher { await effect() }
-    }
+    self.init(eventCasePath, laned: { _, lane in
+      TaskPublisher(lane: lane) { await effect() }
+    })
   }
 
+  /// Iterates an `AsyncSequence` for each matching event.
+  ///
+  /// On a new matching event, the previous iteration is cancelled, and its elements are
+  /// dropped. The new iteration starts only after the previous iteration has ended. The
+  /// `effect` closure itself runs when the event arrives, so it must create the sequence
+  /// without side effects. Do the work during iteration.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) -> S
   ) where Event: CasePathable, S.Element == Event, S.Failure == Never {
-    self.init(eventCasePath) { payload in
-      AsyncSequencePublisher(effect(payload))
-    }
+    self.init(eventCasePath, laned: { payload, lane in
+      AsyncSequencePublisher(effect(payload), lane: lane)
+    })
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {
@@ -451,13 +520,17 @@ struct TaskPublisher<Output>: Publisher {
   typealias Failure = Never
 
   let work: () async -> Output
+  /// The lane that orders this publisher's task after the one launched before it.
+  /// A publisher with its own lane has no predecessor, so it never waits.
+  let lane: EffectLane
 
-  init(work: @escaping () async -> Output) {
+  init(lane: EffectLane = EffectLane(), work: @escaping () async -> Output) {
+    self.lane = lane
     self.work = work
   }
 
   func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
-    let subscription = TaskSubscription(work: work, subscriber: AnySubscriber(subscriber))
+    let subscription = TaskSubscription(work: work, lane: lane, subscriber: AnySubscriber(subscriber))
     subscriber.receive(subscription: subscription)
     subscription.start()
   }
@@ -467,10 +540,12 @@ struct TaskPublisher<Output>: Publisher {
     private var isCancelled = false
     private var handle: Task<Void, Never>?
     private let work: () async -> Output
+    private let lane: EffectLane
     private let subscriber: AnySubscriber<Output, Never>
 
-    init(work: @escaping () async -> Output, subscriber: AnySubscriber<Output, Never>) {
+    init(work: @escaping () async -> Output, lane: EffectLane, subscriber: AnySubscriber<Output, Never>) {
       self.work = work
+      self.lane = lane
       self.subscriber = subscriber
     }
 
@@ -485,7 +560,13 @@ struct TaskPublisher<Output>: Publisher {
         lock.unlock()
         return
       }
-      self.handle = Task { [self] in
+      self.handle = lane.launch { [self] in
+        // The lane runs this closure after the previous task in the lane has ended.
+        // A cancel that arrived during that wait must stop the work before it starts.
+        guard !Task.isCancelled else {
+          subscriber.receive(completion: .finished)
+          return
+        }
         let result = await work()
         // `cancel()` cancels this task, so `Task.isCancelled` covers a cancel
         // that arrives while `work()` is suspended. The lock above only closes
@@ -534,13 +615,16 @@ where Sequence.Failure == Never {
   typealias Failure = Never
 
   let sequence: Sequence
+  /// The lane that orders this publisher's iteration after the one launched before it.
+  let lane: EffectLane
 
-  init(_ sequence: Sequence) {
+  init(_ sequence: Sequence, lane: EffectLane = EffectLane()) {
     self.sequence = sequence
+    self.lane = lane
   }
 
   func receive<S>(subscriber: S) where S: Subscriber, Never == S.Failure, Sequence.Element == S.Input {
-    let subscription = Subscription(sequence: sequence, subscriber: AnySubscriber(subscriber))
+    let subscription = Subscription(sequence: sequence, lane: lane, subscriber: AnySubscriber(subscriber))
     subscriber.receive(subscription: subscription)
     subscription.start()
   }
@@ -550,10 +634,12 @@ where Sequence.Failure == Never {
     private var isCancelled = false
     private var handle: Task<Void, Never>?
     private let sequence: Sequence
+    private let lane: EffectLane
     private let subscriber: AnySubscriber<Sequence.Element, Never>
 
-    init(sequence: Sequence, subscriber: AnySubscriber<Sequence.Element, Never>) {
+    init(sequence: Sequence, lane: EffectLane, subscriber: AnySubscriber<Sequence.Element, Never>) {
       self.sequence = sequence
+      self.lane = lane
       self.subscriber = subscriber
     }
 
@@ -569,7 +655,15 @@ where Sequence.Failure == Never {
       // The iterator is created and consumed entirely inside this task. It
       // never crosses a task boundary, so the sequence need not expose a
       // Sendable iterator to callers.
-      self.handle = Task { [self] in
+      self.handle = lane.launch { [self] in
+        // The lane runs this closure after the previous iteration in the lane has ended.
+        // A cancel that arrived during that wait must stop the iteration before it
+        // starts. The sequence is dropped without an iterator, as when `cancel()`
+        // comes before `start()`.
+        guard !Task.isCancelled else {
+          subscriber.receive(completion: .finished)
+          return
+        }
         // After `cancel()`, values are dropped, but the loop keeps calling
         // `next()`. A cancelled `next()` is how the sequence learns that its
         // observer is gone (for example, `AsyncStream` runs `onTermination`),

@@ -133,6 +133,8 @@ struct MoviesView: View {
 ```
 When we send `.fetchNext` event, it goes to `Reducer`, where we put our system into `.loading` state. That state can derive a request, and `OnChange` observes that request, including the initial state, skips repeated values, and cancels in-flight work when the request changes or becomes `nil`.
 
+The async and `AsyncSequence` forms of `OnChange` and `OnEvent` wait for the cancelled effect to end before the next effect starts. Swift task cancellation is cooperative, so an effect that ignores it delays the next effect until it returns. An effect that is replaced while it waits never starts.
+
 ```swift
 struct Movies: StateMachine {
     struct State {
