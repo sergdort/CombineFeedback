@@ -133,7 +133,7 @@ struct MoviesView: View {
 ```
 When we send `.fetchNext` event, it goes to `Reducer`, where we put our system into `.loading` state. That state can derive a request, and `OnChange` observes that request, including the initial state, skips repeated values, and cancels in-flight work when the request changes or becomes `nil`.
 
-The async and `AsyncSequence` forms of `OnChange` and `OnEvent` wait for the cancelled effect to end before the next effect starts. Swift task cancellation is cooperative, so an effect that ignores it delays the next effect until it returns. An effect that is replaced while it waits never starts.
+`OnChange` and `OnEvent` are latest-wins. A new value or matching event cancels the running effect, drops its output, and starts the new effect at once. The lane never waits for the old effect to end. Swift task cancellation is cooperative, so an async effect that ignores cancellation can still run beside the new one. Its output never reaches the reducer. When two effects must not use one resource at the same time, serialize them at the resource owner (for example, an actor that owns the engine). For another lane policy, write a `Feedback.custom` (see below).
 
 ```swift
 struct Movies: StateMachine {
