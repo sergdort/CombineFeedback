@@ -199,6 +199,12 @@ What follows from it:
 - Give each suspending request an identity, and make the reducer drop a result whose
   identity is not current. Cancellation alone is not enough when the source can emit
   after cancellation.
+- `OnChange` and `OnEvent` are latest-wins: they cancel the replaced effect and start
+  the new one at once, without waiting for the old work to end. When that work ignores
+  cancellation and uses a shared resource (an engine, a player), the resource's owner
+  serializes access, so a cancelled waiter can leave the queue. A machine that needs
+  another replacement policy (concat, wait for the previous effect) states it in a
+  `Feedback.custom` instead of changing these lanes.
 - When a command reports back through a callback, model the wait as a state
   (`starting`, `stopping`) and leave it on the callback's event. Code after the command
   must not read the state and expect the callback to have run.
