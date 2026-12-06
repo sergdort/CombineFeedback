@@ -58,6 +58,8 @@ Primitives to expect:
 | Pure state transition | `Reducer` |
 | Latest/cancellable effect from derived state | `OnChange` |
 | Latest effect from one event type | `OnEvent` |
+| One-at-a-time effect from derived state; only the newest waiting value runs | `OnChangeConflated` |
+| Every event of one type runs its effect; none is cancelled | `OnEventMerged` |
 | Fire-and-forget work that emits no events, inline or async | `SideEffect`, `SideEffect(synchronous:)` |
 | Work that starts once, when the store starts | `OnStoreStart` |
 | Advanced stream or cancellation behavior | `Feedback.custom` |
@@ -202,9 +204,17 @@ What follows from it:
 - `OnChange` and `OnEvent` are latest-wins: they cancel the replaced effect and start
   the new one at once, without waiting for the old work to end. When that work ignores
   cancellation and uses a shared resource (an engine, a player), the resource's owner
-  serializes access, so a cancelled waiter can leave the queue. A machine that needs
-  another replacement policy (concat, wait for the previous effect) states it in a
-  `Feedback.custom` instead of changing these lanes.
+  serializes access, so a cancelled waiter can leave the queue.
+- Pick the lane by the run policy the effect needs. Each policy is its own named type;
+  none is a parameter:
+  - Latest-wins (`OnChange`, `OnEvent`) for a change of mind: a new query or selection
+    replaces the old one.
+  - Conflate (`OnChangeConflated`) for "store the newest": work a cancel cannot undo,
+    such as a write. One effect runs at a time, it is never cancelled, and only the
+    newest waiting value runs after it.
+  - Merge (`OnEventMerged`) for independent commands, such as deletes: every event runs
+    its effect at once, and none is cancelled or dropped.
+  Any other policy goes in a `Feedback.custom`, not in a change to these lanes.
 - When a command reports back through a callback, model the wait as a state
   (`starting`, `stopping`) and leave it on the callback's event. Code after the command
   must not read the state and expect the callback to have run.

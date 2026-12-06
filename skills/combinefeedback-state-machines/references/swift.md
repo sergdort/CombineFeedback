@@ -6,7 +6,7 @@ the Swift code for it. Headings match the headings in `SKILL.md`.
 ## Primitives
 
 Swift names for the primitives in the `SKILL.md` table: `StateMachine`, `Reducer`,
-`OnChange`, `OnEvent`, `SideEffect`, `OnStoreStart`, `Feedback.custom`, `Scope`, and `IfLet`. A reducer is
+`OnChange`, `OnEvent`, `OnChangeConflated`, `OnEventMerged`, `SideEffect`, `OnStoreStart`, `Feedback.custom`, `Scope`, and `IfLet`. A reducer is
 usually `(inout State, Event) -> Void`.
 
 ## Make Impossible States Unrepresentable
