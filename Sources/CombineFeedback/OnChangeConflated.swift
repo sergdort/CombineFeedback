@@ -99,13 +99,8 @@ private final class ConflatedLane<Value>: Cancellable, @unchecked Sendable {
       self?.receive(value)
     }
     lock.lock()
-    if isCancelled {
-      lock.unlock()
-      subscription.cancel()
-    } else {
-      upstream = subscription
-      lock.unlock()
-    }
+    upstream = subscription
+    lock.unlock()
   }
 
   func cancel() {
@@ -138,16 +133,19 @@ private final class ConflatedLane<Value>: Cancellable, @unchecked Sendable {
       return
     }
     isRunning = true
+    let id = nextGeneration()
     lock.unlock()
-    run(value)
+    run(value, id: id)
   }
 
-  private func run(_ value: Value) {
-    lock.lock()
+  /// Call with `lock` held, in the same section that starts the run, so a run never has an
+  /// earlier id than the run it follows.
+  private func nextGeneration() -> Int {
     generation += 1
-    let id = generation
-    lock.unlock()
+    return generation
+  }
 
+  private func run(_ value: Value, id: Int) {
     let subscription = effect(value).sink(
       receiveCompletion: { [weak self] _ in self?.finish(id) },
       receiveValue: { _ in }
@@ -180,7 +178,8 @@ private final class ConflatedLane<Value>: Cancellable, @unchecked Sendable {
       return
     }
     waiting = .none
+    let nextID = nextGeneration()
     lock.unlock()
-    run(next)
+    run(next, id: nextID)
   }
 }

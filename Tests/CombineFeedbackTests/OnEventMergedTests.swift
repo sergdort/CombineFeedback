@@ -18,7 +18,7 @@ final class OnEventMergedTests: XCTestCase {
   }
 
   func test_every_event_runs_while_the_first_effect_is_still_running_and_every_output_arrives() async {
-    let probe = EffectProbe(blocking: ["a"])
+    let probe = EffectProbe(blocking: ["a", "b", "c"])
     let tap = StateTap()
     let started = probe.watch("a.start", "b.start", "c.start")
     started.expectedFulfillmentCount = 3
@@ -29,7 +29,13 @@ final class OnEventMergedTests: XCTestCase {
     input.send(.setRequest("c"))
     await fulfillment(of: [started], timeout: 1)
 
+    // Release in the order b, c, a, so the order of the outputs is known.
+    let b = tap.expect(values: ["b"])
+    await probe.release("b")
+    await fulfillment(of: [b], timeout: 1)
+
     let bAndC = tap.expect(values: ["b", "c"])
+    await probe.release("c")
     await fulfillment(of: [bAndC], timeout: 1)
 
     let all = tap.expect(values: ["b", "c", "a"])
@@ -38,26 +44,31 @@ final class OnEventMergedTests: XCTestCase {
   }
 
   func test_teardown_cancels_the_running_effects() async {
-    let probe = EffectProbe(blocking: ["a"])
+    let probe = EffectProbe(blocking: ["a", "b"])
     let sawCancellation = LockedArray<Bool>()
-    let aStarted = probe.watch("a.start")
-    let aEnded = probe.watch("a.end")
+    let started = probe.watch("a.start", "b.start")
+    started.expectedFulfillmentCount = 2
+    let checked = expectation(description: "both effects checked for cancellation")
+    checked.expectedFulfillmentCount = 2
     cancellable = makeSystem(
       effect: OnEventMerged<LaneState, LaneEvent, String?>(\.setRequest) { request async in
         let name = request ?? "nil"
         await probe.run(name)
         sawCancellation.append(Task.isCancelled)
+        checked.fulfill()
         return .response(name)
       }
     ).sink { _ in }
     input.send(.setRequest("a"))
-    await fulfillment(of: [aStarted], timeout: 1)
+    input.send(.setRequest("b"))
+    await fulfillment(of: [started], timeout: 1)
 
     cancellable?.cancel()
     cancellable = nil
     await probe.release("a")
-    await fulfillment(of: [aEnded], timeout: 1)
-    XCTAssertEqual(sawCancellation.values, [true])
+    await probe.release("b")
+    await fulfillment(of: [checked], timeout: 1)
+    XCTAssertEqual(sawCancellation.values, [true, true])
   }
 
   // MARK: Helpers

@@ -107,12 +107,13 @@ final class OnChangeConflatedTests: XCTestCase {
     let probe = EffectProbe(blocking: ["a"])
     let sawCancellation = LockedArray<Bool>()
     let aStarted = probe.watch("a.start")
-    let aEnded = probe.watch("a.end")
+    let aChecked = expectation(description: "a checked for cancellation")
     cancellable = makeSystem(
       initial: LaneState(request: "a"),
       effect: OnChangeConflated<LaneState, LaneEvent, String>(of: \.request) { request async in
         await probe.run(request)
         sawCancellation.append(Task.isCancelled)
+        aChecked.fulfill()
         return .response(request)
       }
     ).sink { _ in }
@@ -121,7 +122,7 @@ final class OnChangeConflatedTests: XCTestCase {
     cancellable?.cancel()
     cancellable = nil
     await probe.release("a")
-    await fulfillment(of: [aEnded], timeout: 1)
+    await fulfillment(of: [aChecked], timeout: 1)
     XCTAssertEqual(sawCancellation.values, [true])
   }
 
@@ -138,6 +139,37 @@ final class OnChangeConflatedTests: XCTestCase {
     input.send(.setRequest("c"))
 
     XCTAssertEqual(states.last?.values, ["a", "b", "c"])
+  }
+
+  /// The run that ends inside `sink` must not replace the subscription of the run it started.
+  /// "b" ends at once and sends `setRequest("c")`, so "c" starts inside the "b" run.
+  func test_an_effect_that_ends_synchronously_keeps_the_next_running_effect_alive() async {
+    let probe = EffectProbe(blocking: ["a", "c"])
+    let tap = StateTap()
+    let aStarted = probe.watch("a.start")
+    let cStarted = probe.watch("c.start")
+    cancellable = makeSystem(
+      initial: LaneState(request: "a"),
+      effect: OnChangeConflated<LaneState, LaneEvent, String>(of: \.request) { request -> AnyPublisher<LaneEvent, Never> in
+        if request == "b" {
+          return Just(LaneEvent.setRequest("c")).eraseToAnyPublisher()
+        }
+        return TaskPublisher {
+          await probe.run(request)
+          return LaneEvent.response(request)
+        }
+        .eraseToAnyPublisher()
+      }
+    ).sink { tap.receive($0) }
+    await fulfillment(of: [aStarted], timeout: 1)
+
+    input.send(.setRequest("b"))
+    await probe.release("a")
+    await fulfillment(of: [cStarted], timeout: 1)
+
+    let cDelivered = tap.expect(values: ["a", "c"])
+    await probe.release("c")
+    await fulfillment(of: [cDelivered], timeout: 1)
   }
 
   // MARK: Helpers
