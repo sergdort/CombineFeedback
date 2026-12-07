@@ -44,6 +44,9 @@ public final class TestStore<State, Event> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
   public let store: Store<State, Event>
 
+  /// The executor that runs this store's async effects. Nothing runs until `runCurrent()`.
+  public let effects: TestEffectExecutor
+
   /// Every state the loop has emitted, plus how far `wait` has consumed it.
   ///
   /// `wait` matches against this recorded trajectory rather than the
@@ -59,11 +62,17 @@ public final class TestStore<State, Event> {
   private let recorder = Locked<Recorder>(Recorder())
   private var bag = Set<AnyCancellable>()
 
+  /// Creates a test store whose async effects run on `effects`, a new executor by default.
+  ///
+  /// Effects do not run until the test calls `runCurrent()`. Pass `effects: nil` to start
+  /// them on the global executor, as a production `Store` does, and read state with `wait`.
   public init<M: StateMachine>(
     initial: State,
-    machine: M
+    machine: M,
+    effects: TestEffectExecutor? = TestEffectExecutor()
   ) where M.State == State, M.Event == Event {
-    let store = Store(initial: initial, machine: machine, drainsOnMainThread: true)
+    let store = Store(initial: initial, machine: machine, drainsOnMainThread: true, effects: effects)
+    self.effects = effects ?? TestEffectExecutor()
     self.store = store
     store.publisher.sink { [recorder] state in
       recorder.withLock { $0.states.append(state) }
@@ -78,6 +87,23 @@ public final class TestStore<State, Event> {
   /// feedbacks before `send` returns.
   public func send(_ event: Event) {
     store.send(event: event)
+  }
+
+  /// Runs every ready effect until each one waits again (on a gate, a clock sleep, a stream),
+  /// and reduces every event they sent. Effects that those events start run too.
+  ///
+  /// After it returns, a plain read of `state` is safe: no polling. It gives `@MainActor`
+  /// steps a turn (the test runs on the main actor) but does not wait for other executors
+  /// (an actor with a custom executor, a real queue). Use `wait(until:)` for that work.
+  public func runCurrent() async {
+    // One `Task.yield()` per round gives `@MainActor` steps inside an effect a turn on the
+    // main actor, where the test runs. The effect then resumes on the executor and the next
+    // round runs it.
+    for _ in 0 ..< 100 {
+      effects.runCurrent()
+      await Task.yield()
+      if effects.pendingJobCount == 0 { return }
+    }
   }
 
   /// Suspends until some state the loop has reached satisfies `predicate`, or
@@ -120,6 +146,8 @@ public final class TestStore<State, Event> {
         )
         return
       }
+      // Run ready effects too, so `wait` also works with the default test executor.
+      effects.runCurrent()
       await Task.yield()
     }
   }

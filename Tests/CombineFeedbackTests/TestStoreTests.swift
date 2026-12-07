@@ -114,10 +114,9 @@ final class TestStoreTests: XCTestCase {
 
     store.send(.fetchNext)
 
-    // Spin (not via `wait`) until the loop is back at `.idle` with data.
-    while !(store.state.status == .idle && !store.state.items.isEmpty) {
-      await Task.yield()
-    }
+    // Settle the loop (not via `wait`) to `.idle` with data. Effects run in `runCurrent()`.
+    await store.runCurrent()
+    XCTAssertEqual(store.state.items, [10])
 
     let reporter = RecordingIssueReporter()
     await withIssueReporters([reporter]) {

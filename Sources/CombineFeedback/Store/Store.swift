@@ -23,7 +23,27 @@ open class Store<State, Event> {
     self.box = RootStoreBox(
       initial: initial,
       machine: machine,
-      drainsOnMainThread: false
+      drainsOnMainThread: false,
+      effectExecutor: nil
+    )
+  }
+
+  /// Creates a store that starts every async effect on `effects`.
+  ///
+  /// The plain initializer starts them on the global concurrent executor. Pass an executor to
+  /// control when effects run, for example `CombineFeedbackTest`'s `TestEffectExecutor`.
+  /// Effects keep the executor as their task executor preference (SE-0417), so code that an
+  /// effect awaits also runs on it, unless that code is isolated to an actor with its own executor.
+  public init<M: StateMachine>(
+    initial: State,
+    machine: M,
+    effects: any TaskExecutor
+  ) where M.State == State, M.Event == Event {
+    self.box = RootStoreBox(
+      initial: initial,
+      machine: machine,
+      drainsOnMainThread: false,
+      effectExecutor: effects
     )
   }
 
@@ -41,12 +61,14 @@ open class Store<State, Event> {
   public init<M: StateMachine>(
     initial: State,
     machine: M,
-    drainsOnMainThread: Bool
+    drainsOnMainThread: Bool,
+    effects: (any TaskExecutor)? = nil
   ) where M.State == State, M.Event == Event {
     self.box = RootStoreBox(
       initial: initial,
       machine: machine,
-      drainsOnMainThread: drainsOnMainThread
+      drainsOnMainThread: drainsOnMainThread,
+      effectExecutor: effects
     )
   }
 

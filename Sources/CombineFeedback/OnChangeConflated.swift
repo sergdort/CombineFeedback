@@ -25,22 +25,38 @@ public struct OnChangeConflated<State, Event, Value>: StateMachine {
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) -> Effect
   ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
-    self.feedback = Feedback { input, output in
-      ConflatedLane<Value>(
-        values: input.changes(of: projection).map(Optional.some).eraseToAnyPublisher(),
-        effect: { effect($0).enqueue(to: output).eraseToAnyPublisher() }
-      )
-    }
+    self.init(of: projection, output: { value, _ in effect(value) })
   }
 
   public init<Effect: Publisher>(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) -> Effect
   ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
+    self.init(of: projection, output: { value, _ in effect(value) })
+  }
+
+  /// Builds the effect with the loop's output, so an async effect can start on the store's
+  /// effect executor.
+  init<Effect: Publisher>(
+    of projection: @escaping (State) -> Value,
+    output makeEffect: @escaping (Value, FeedbackOutput<Event>) -> Effect
+  ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
+    self.feedback = Feedback { input, output in
+      ConflatedLane<Value>(
+        values: input.changes(of: projection).map(Optional.some).eraseToAnyPublisher(),
+        effect: { makeEffect($0, output).enqueue(to: output).eraseToAnyPublisher() }
+      )
+    }
+  }
+
+  init<Effect: Publisher>(
+    of projection: @escaping (State) -> Value?,
+    output makeEffect: @escaping (Value, FeedbackOutput<Event>) -> Effect
+  ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
     self.feedback = Feedback { input, output in
       ConflatedLane<Value>(
         values: input.changes(of: projection),
-        effect: { effect($0).enqueue(to: output).eraseToAnyPublisher() }
+        effect: { makeEffect($0, output).enqueue(to: output).eraseToAnyPublisher() }
       )
     }
   }
@@ -52,9 +68,9 @@ public struct OnChangeConflated<State, Event, Value>: StateMachine {
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) async -> Event
   ) where Value: Equatable {
-    self.init(of: projection) { value in
-      TaskPublisher { await effect(value) }
-    }
+    self.init(of: projection, output: { value, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect(value) }
+    })
   }
 
   /// One task at a time: a new value waits for the running task, and only the newest value
@@ -64,9 +80,9 @@ public struct OnChangeConflated<State, Event, Value>: StateMachine {
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) async -> Event
   ) where Value: Equatable {
-    self.init(of: projection) { value in
-      TaskPublisher { await effect(value) }
-    }
+    self.init(of: projection, output: { value, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect(value) }
+    })
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {

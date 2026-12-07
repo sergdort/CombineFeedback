@@ -34,6 +34,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   /// main thread starts. Only `CombineFeedbackTest` sets this, through
   /// `Store`'s testing SPI.
   private let drainsOnMainThread: Bool
+  private let effectExecutor: (any TaskExecutor)?
   private lazy var eventConsumer = FeedbackEventConsumer<Event>(
     process: { [weak self] event, token in self?.process(event, for: token) },
     dequeueAllEvents: { [weak self] token in self?.dequeueAllEvents(for: token) }
@@ -44,8 +45,10 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     feedbacks: [Feedback<State, Event>],
     sink: S,
     reducer: Reducer<State, Event>,
-    drainsOnMainThread: Bool
+    drainsOnMainThread: Bool,
+    effectExecutor: (any TaskExecutor)?
   ) {
+    self.effectExecutor = effectExecutor
     self.state = state
     self.feedbacks = feedbacks
     self.sink = sink
@@ -62,7 +65,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     self.cancelable = feedbacks.map {
       $0.run(
         FeedbackInput(updates: stateDidChange.eraseToAnyPublisher()),
-        FeedbackOutput(consumer: eventConsumer)
+        FeedbackOutput(consumer: eventConsumer, effectExecutor: effectExecutor)
       )
     }
     _ = self.sink.receive(state)
