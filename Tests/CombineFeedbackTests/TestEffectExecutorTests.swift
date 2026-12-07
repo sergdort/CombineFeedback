@@ -91,6 +91,15 @@ private func streamMachine(_ stream: AsyncStream<EffectEvent>) -> some StateMach
   }
 }
 
+private func recorderMachine(_ record: @escaping @Sendable (String) async -> Void) -> some StateMachine<EffectState, EffectEvent> {
+  Machine {
+    effectReducer()
+    SideEffect<EffectState, EffectEvent> { _, event in
+      if case let .setRequest(request?) = event { await record(request) }
+    }
+  }
+}
+
 // MARK: - TestEffectExecutor
 
 @MainActor
@@ -314,5 +323,40 @@ final class TestEffectExecutorTests: XCTestCase {
     XCTAssertEqual(store.state.responses, [])
     await store.runCurrent()
     XCTAssertEqual(store.state.responses, ["a"])
+  }
+
+  /// A nonisolated async closure that a `SideEffect` calls runs inside `runCurrent()`.
+  func test_a_nonisolated_recorder_called_from_a_SideEffect_runs_inside_runCurrent() async {
+    let progress = Progress()
+    let store = TestStore(
+      initial: EffectState(),
+      machine: recorderMachine { progress.mark($0) }
+    )
+
+    store.send(.setRequest("a"))
+    XCTAssertEqual(progress.value, [])
+    await store.runCurrent()
+    XCTAssertEqual(progress.value, ["a"])
+  }
+
+  /// `runCurrent()` is pure: it does not give the main actor a turn. A `@MainActor` step stays
+  /// pending until the test suspends on its own.
+  func test_runCurrent_does_not_flush_MainActor_steps() async {
+    let progress = Progress()
+    let store = TestStore(
+      initial: EffectState(),
+      machine: recorderMachine { value in
+        await mainActorPing()
+        progress.mark(value)
+      }
+    )
+
+    store.send(.setRequest("a"))
+    await store.runCurrent()
+    XCTAssertEqual(progress.value, [], "the main actor step is still queued behind the test")
+
+    await Task.yield()
+    await store.runCurrent()
+    XCTAssertEqual(progress.value, ["a"])
   }
 }

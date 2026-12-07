@@ -103,9 +103,27 @@ a machine never arrives — a real bug — and then reports a failure at the cal
 1. Set up the machine with **test doubles** for its dependencies, using the app's
    existing injection approach. Use immediate stubs so the loop settles instantly;
    use spies when you need to assert calls.
-2. `send` the event(s) under test.
-3. `wait` for the user-observable destination state.
-4. Assert on `state` for data, and on your test double for side effects.
+2. `send` the event(s) under test. `send` reduces and queues effects; it does not run them.
+3. `await store.runCurrent()`. It runs every ready effect until each one waits again
+   (gate, clock sleep, stream) and reduces every event they sent.
+4. Assert on `state` with a plain `#expect`, and on your test double for side effects.
+   No polling and no yielding.
+
+### runCurrent Rules
+
+- A gate `release()`, a `TestClock.advance`, and an `AsyncStream` yield only make a task
+  ready. Call `runCurrent()` after each one.
+- `runCurrent()` is pure: no `Task.yield()`, no main-queue flush. It does not wait for work
+  on other executors (a real DB queue, an actor with a custom executor). Use
+  `wait(until:)` only for that work.
+- Machine contracts are nonisolated and `async`, or return streams: navigation closures,
+  dependency protocols. A caller that needs the main actor marks its own closure
+  `@MainActor`. Implementations that need the main thread hop inside themselves. Test
+  fakes are nonisolated (`Sendable` class with a lock, `@Sendable` closures).
+- A closure literal written in a `@MainActor` test inherits `@MainActor` unless its
+  parameter type is `@Sendable`. An effect that calls it hops to the main actor, which the
+  test holds, so `runCurrent()` returns with the effect still pending. Type fakes as
+  `@Sendable`.
 
 ### Substitute Dependencies With Test Doubles
 

@@ -92,18 +92,12 @@ public final class TestStore<State, Event> {
   /// Runs every ready effect until each one waits again (on a gate, a clock sleep, a stream),
   /// and reduces every event they sent. Effects that those events start run too.
   ///
-  /// After it returns, a plain read of `state` is safe: no polling. It gives `@MainActor`
-  /// steps a turn (the test runs on the main actor) but does not wait for other executors
-  /// (an actor with a custom executor, a real queue). Use `wait(until:)` for that work.
+  /// After it returns, a plain read of `state` is safe: no polling, no yielding. It is pure:
+  /// it never gives the main actor a turn and never waits for other executors (a `@MainActor`
+  /// step, an actor with a custom executor, a real queue). Keep machine contracts nonisolated
+  /// so effects stay on the test executor. Use `wait(until:)` for work on other executors.
   public func runCurrent() async {
-    // One `Task.yield()` per round gives `@MainActor` steps inside an effect a turn on the
-    // main actor, where the test runs. The effect then resumes on the executor and the next
-    // round runs it.
-    for _ in 0 ..< 100 {
-      effects.runCurrent()
-      await Task.yield()
-      if effects.pendingJobCount == 0 { return }
-    }
+    effects.runCurrent()
   }
 
   /// Suspends until some state the loop has reached satisfies `predicate`, or

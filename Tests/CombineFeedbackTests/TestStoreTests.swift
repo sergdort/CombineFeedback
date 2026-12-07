@@ -8,7 +8,7 @@ import XCTest
 // A fetch + pagination + retry machine mirroring the Example `Movies` machine,
 // inlined so these tests run under `swift test` without the Xcode app target.
 private struct Fetcher: StateMachine {
-  let fetch: (Int) async throws -> [Int]
+  let fetch: @Sendable (Int) async throws -> [Int]
 
   struct State: Equatable {
     var items: [Int] = []

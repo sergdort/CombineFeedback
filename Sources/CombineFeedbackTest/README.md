@@ -41,11 +41,30 @@ Add the product to your test target:
 ```swift
 let store = TestStore(initial: State, machine: SomeMachine)
 
-store.send(_ event: Event)                              // drive the loop
-await store.wait(timeout:until:) { state in Bool }      // suspend until a state is reached
+store.send(_ event: Event)                              // reduce the event, queue its effects
+await store.runCurrent()                                // run every ready effect until each one waits
+await store.wait(timeout:until:) { state in Bool }      // suspend until work on another executor lands
 store.state                                             // the current state
 ```
 
+- **Effects run only in `runCurrent()`.** A `TestStore` owns a `TestEffectExecutor`, a
+  serial, manual executor. `send` reduces the event and queues the effects it starts; it
+  does not run them. `runCurrent()` runs every ready effect until each one waits again
+  (on a gate, a clock sleep, a stream) and reduces every event they sent. After it
+  returns, a plain `#expect(store.state ...)` is safe: no polling, no yielding.
+  A gate release, a `TestClock.advance`, or an `AsyncStream` yield only makes a task ready;
+  the test calls `runCurrent()` to run it.
+- `runCurrent()` is pure. It never gives the main actor a turn and never waits for other
+  executors. So keep machine contracts (navigation closures, dependency protocols)
+  **nonisolated** and `async`, or return streams. An effect that calls a `@MainActor`
+  closure leaves the test executor and does not finish inside `runCurrent()`. The caller
+  that needs the main actor marks its own closure `@MainActor`, and test fakes stay
+  nonisolated (`Sendable` class with a lock, `@Sendable` closures). Closures you write in a
+  `@MainActor` test inherit `@MainActor` unless the parameter type is `@Sendable`.
+- Use `wait` only for work on other executors (a real DB queue, an actor with a custom
+  executor). It pumps the test executor too, so it also works in a mixed test.
+- `TestStore(initial:machine:effects: nil)` starts effects on the global executor like a
+  production `Store`. Prefer the default.
 - `wait` completes the **instant** the loop reaches a matching state — with
   immediate mocks that's microseconds.
 - `TestStore` is `@MainActor`, and it reduces events only on the main thread.
