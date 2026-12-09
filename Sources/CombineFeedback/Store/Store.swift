@@ -117,8 +117,9 @@ open class Store<State, Event> {
 ///   `CurrentValueSubject` that already serialises reads and writes, and a scoped
 ///   box derives from its parent without holding mutable state of its own.
 /// - `send(event:)` goes through `Feedback.input`, whose `Floodgate` queues events
-///   behind an `NSLock`/`Atomic` pair. Reduction is exclusive per drain, so
-///   concurrent sends from any number of threads are ordered, never dropped and
+///   behind two `NSLock`s: one for the queue, one for the drain. Reduction is
+///   exclusive per drain, so concurrent sends from any number of threads are
+///   ordered, never dropped and
 ///   never reduced concurrently.
 ///
 /// Everything else is compiler-checked. Scope projections and event transforms

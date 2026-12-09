@@ -25,7 +25,9 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   private var hasStarted = false
   private var cancelable: Cancellable?
 
-  private let queue = Atomic(QueueState())
+  /// Guards `queue`. Events arrive from any thread; `reducerLock` guards only the drain.
+  private let queueLock = NSLock()
+  private var queue = QueueState()
   private let reducer: Reducer<State, Event>
   private let feedbacks: [Feedback<State, Event>]
   private let sink: S
@@ -78,8 +80,8 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   func cancel() {
     stateDidChange.send(completion: .finished)
     cancelable?.cancel()
-    queue.modify {
-      $0.isOuterLifetimeEnded = true
+    queueLock.withLock {
+      queue.isOuterLifetimeEnded = true
     }
   }
 
@@ -100,7 +102,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   /// `dequeueAllEvents(for:)` still removes it if its source is cancelled.
   private func processDrainingOnMainThread(_ event: Event, for token: Token) {
     guard Thread.isMainThread else {
-      queue.modify { $0.pending.append((event, token)) }
+      queueLock.withLock { queue.pending.append((event, token)) }
       let request = MainThreadDrain(floodgate: self)
       DispatchQueue.main.async { request.floodgate?.admitPendingAndDrain() }
       return
@@ -111,9 +113,9 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     // drain reduce it. A successful `try` starts an outer drain: admit the
     // events that arrived before it first, in the order they arrived.
     let startsDrain = reducerLock.try()
-    queue.modify {
-      if startsDrain { $0.admitPending() }
-      $0.events.append((event, token))
+    queueLock.withLock {
+      if startsDrain { queue.admitPending() }
+      queue.events.append((event, token))
     }
     if startsDrain { drainHoldingLock() }
   }
@@ -125,7 +127,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   }
 
   private func admitPendingAndDrain() {
-    queue.modify { $0.admitPending() }
+    queueLock.withLock { queue.admitPending() }
     drainIfPossible()
   }
 
@@ -138,7 +140,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     repeat {
       drainEvents()
       reducerLock.unlock()
-    } while queue.withValue({ $0.hasEvents }) && reducerLock.try()
+    } while queueLock.withLock({ queue.hasEvents }) && reducerLock.try()
     // ^^^
     // Restart the event draining after we unlock the reducer lock, iff:
     //
@@ -162,25 +164,22 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   }
 
   private func dequeueAllEvents(for token: Token) {
-    queue.modify {
-      $0.events.removeAll(where: { _, t in t == token })
-      $0.pending.removeAll(where: { _, t in t == token })
+    queueLock.withLock {
+      queue.events.removeAll(where: { _, t in t == token })
+      queue.pending.removeAll(where: { _, t in t == token })
     }
   }
 
   private func enqueue(_ event: Event, for token: Token) {
-    queue.modify { state -> QueueState in
-      state.events.append((event, token))
-      return state
-    }
+    queueLock.withLock { queue.events.append((event, token)) }
   }
 
   private func dequeue() -> Event? {
-    queue.modify {
-      guard !$0.isOuterLifetimeEnded, !$0.events.isEmpty else {
+    queueLock.withLock {
+      guard !queue.isOuterLifetimeEnded, !queue.events.isEmpty else {
         return nil
       }
-      return $0.events.removeFirst().0
+      return queue.events.removeFirst().0
     }
   }
 

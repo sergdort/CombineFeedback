@@ -1,4 +1,4 @@
-import Foundation
+import Synchronization
 
 /// A serial task executor that runs nothing until the test calls `runCurrent()`.
 ///
@@ -14,24 +14,19 @@ import Foundation
 /// `runCurrent()` does not wait for work on other executors: a `@MainActor` call, an actor
 /// with a custom executor, or a real queue. The task resumes on this executor when that work
 /// ends. The test then calls `runCurrent()` again, or waits with `TestStore.wait(until:)`.
-public final class TestEffectExecutor: TaskExecutor, @unchecked Sendable {
-  private let lock = NSLock()
-  private var jobs: [UnownedJob] = []
+public final class TestEffectExecutor: TaskExecutor, Sendable {
+  private let jobs = Mutex<[UnownedJob]>([])
 
   public init() {}
 
   /// The number of jobs that wait for `runCurrent()`.
   public var pendingJobCount: Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return jobs.count
+    jobs.withLock { $0.count }
   }
 
   public func enqueue(_ job: consuming ExecutorJob) {
     let job = UnownedJob(job)
-    lock.lock()
-    jobs.append(job)
-    lock.unlock()
+    jobs.withLock { $0.append(job) }
   }
 
   /// Runs every ready job, including jobs that those jobs queue, until no job is ready.
@@ -51,8 +46,6 @@ public final class TestEffectExecutor: TaskExecutor, @unchecked Sendable {
   }
 
   private func dequeue() -> UnownedJob? {
-    lock.lock()
-    defer { lock.unlock() }
-    return jobs.isEmpty ? nil : jobs.removeFirst()
+    jobs.withLock { $0.isEmpty ? nil : $0.removeFirst() }
   }
 }
