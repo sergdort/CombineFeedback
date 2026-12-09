@@ -250,26 +250,28 @@ public struct OnChange<State, Event, Value>: StateMachine {
   }
 
   /// Latest-wins: a new value cancels the running sequence, drops its elements, and starts the new
-  /// sequence at once, with no wait. See ``OnChange``.
+  /// sequence at once, with no wait. `effect` builds the sequence inside the effect's job, so a
+  /// value replaced before its job runs builds no sequence. See ``OnChange``.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) -> S
   ) where Value: Equatable, S.Element == Event, S.Failure == Never {
     self.init(of: projection, output: { value, output in
-      AsyncSequencePublisher(effect(value), executor: output.effectExecutor)
+      AsyncSequencePublisher(executor: output.effectExecutor) { effect(value) }
     })
   }
 
   /// Latest-wins: a new value cancels the running sequence, drops its elements, and starts the new
-  /// sequence at once, with no wait. See ``OnChange``.
+  /// sequence at once, with no wait. `effect` builds the sequence inside the effect's job, so a
+  /// value replaced before its job runs builds no sequence. See ``OnChange``.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) -> S
   ) where Value: Equatable, S.Element == Event, S.Failure == Never {
     self.init(of: projection, output: { value, output in
-      AsyncSequencePublisher(effect(value), executor: output.effectExecutor)
+      AsyncSequencePublisher(executor: output.effectExecutor) { effect(value) }
     })
   }
 
@@ -362,14 +364,15 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
   }
 
   /// Latest-wins: a new matching event cancels the running sequence, drops its elements, and starts
-  /// the new sequence at once, with no wait. See ``OnEvent``.
+  /// the new sequence at once, with no wait. `effect` builds the sequence inside the effect's job,
+  /// so an event replaced before its job runs builds no sequence. See ``OnEvent``.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) -> S
   ) where Event: CasePathable, S.Element == Event, S.Failure == Never {
     self.init(eventCasePath, output: { payload, output in
-      AsyncSequencePublisher(effect(payload), executor: output.effectExecutor)
+      AsyncSequencePublisher(executor: output.effectExecutor) { effect(payload) }
     })
   }
 
@@ -610,16 +613,19 @@ where Sequence.Failure == Never {
   typealias Output = Sequence.Element
   typealias Failure = Never
 
-  let sequence: Sequence
   let executor: (any TaskExecutor)?
+  /// Builds the sequence inside the effect's job, like `Deferred`. A sequence such as
+  /// `AsyncStream` starts its work when it is built, so a job cancelled before it runs
+  /// must never build it.
+  let makeSequence: () -> Sequence
 
-  init(_ sequence: Sequence, executor: (any TaskExecutor)?) {
-    self.sequence = sequence
+  init(executor: (any TaskExecutor)?, makeSequence: @escaping () -> Sequence) {
     self.executor = executor
+    self.makeSequence = makeSequence
   }
 
   func receive<S>(subscriber: S) where S: Subscriber, Never == S.Failure, Sequence.Element == S.Input {
-    let subscription = Subscription(executor: executor, sequence: sequence, subscriber: AnySubscriber(subscriber))
+    let subscription = Subscription(executor: executor, makeSequence: makeSequence, subscriber: AnySubscriber(subscriber))
     subscriber.receive(subscription: subscription)
     subscription.start()
   }
@@ -629,12 +635,16 @@ where Sequence.Failure == Never {
     private var isCancelled = false
     private var handle: Task<Void, Never>?
     private let executor: (any TaskExecutor)?
-    private let sequence: Sequence
+    private let makeSequence: () -> Sequence
     private let subscriber: AnySubscriber<Sequence.Element, Never>
 
-    init(executor: (any TaskExecutor)?, sequence: Sequence, subscriber: AnySubscriber<Sequence.Element, Never>) {
+    init(
+      executor: (any TaskExecutor)?,
+      makeSequence: @escaping () -> Sequence,
+      subscriber: AnySubscriber<Sequence.Element, Never>
+    ) {
       self.executor = executor
-      self.sequence = sequence
+      self.makeSequence = makeSequence
       self.subscriber = subscriber
     }
 
@@ -651,6 +661,12 @@ where Sequence.Failure == Never {
       // never crosses a task boundary, so the sequence need not expose a
       // Sendable iterator to callers.
       self.handle = Task(executorPreference: executor) { [self] in
+        // A job cancelled before it runs builds no sequence: a newer value replaced it.
+        guard !Task.isCancelled else {
+          subscriber.receive(completion: .finished)
+          return
+        }
+        let sequence = makeSequence()
         // After `cancel()`, values are dropped, but the loop keeps calling
         // `next()`. A cancelled `next()` is how the sequence learns that its
         // observer is gone (for example, `AsyncStream` runs `onTermination`),

@@ -91,6 +91,34 @@ private func streamMachine(_ stream: AsyncStream<EffectEvent>) -> some StateMach
   }
 }
 
+/// Each lane records the value it builds a sequence for, and the sequence answers that value.
+private func changeSequenceMachine(_ built: Progress) -> some StateMachine<EffectState, EffectEvent> {
+  Machine {
+    effectReducer()
+    OnChange<EffectState, EffectEvent, String>(of: \.request) { request in
+      built.mark(request)
+      return answer(request)
+    }
+  }
+}
+
+private func eventSequenceMachine(_ built: Progress) -> some StateMachine<EffectState, EffectEvent> {
+  Machine {
+    effectReducer()
+    OnEvent<EffectState, EffectEvent, String?>(\.setRequest) { request in
+      built.mark(request ?? "nil")
+      return answer(request ?? "nil")
+    }
+  }
+}
+
+private func answer(_ request: String) -> AsyncStream<EffectEvent> {
+  AsyncStream { continuation in
+    continuation.yield(.response(request))
+    continuation.finish()
+  }
+}
+
 private func recorderMachine(_ record: @escaping @Sendable (String) async -> Void) -> some StateMachine<EffectState, EffectEvent> {
   Machine {
     effectReducer()
@@ -277,6 +305,32 @@ final class TestEffectExecutorTests: XCTestCase {
     await gate.open()
     executor.runCurrent()
     XCTAssertEqual(store.state.responses, ["fast"], "the cancelled effect's output is dropped")
+  }
+
+  func test_onChange_builds_no_sequence_for_a_value_replaced_before_its_job_runs() {
+    let built = Progress()
+    let executor = TestEffectExecutor()
+    let store = Store(initial: EffectState(), machine: changeSequenceMachine(built), effects: executor)
+
+    store.send(event: .setRequest("a"))
+    store.send(event: .setRequest("b"))
+    executor.runCurrent()
+
+    XCTAssertEqual(built.value, ["b"], "the replaced value's sequence is never built")
+    XCTAssertEqual(store.state.responses, ["b"])
+  }
+
+  func test_onEvent_builds_no_sequence_for_an_event_replaced_before_its_job_runs() {
+    let built = Progress()
+    let executor = TestEffectExecutor()
+    let store = Store(initial: EffectState(), machine: eventSequenceMachine(built), effects: executor)
+
+    store.send(event: .setRequest("a"))
+    store.send(event: .setRequest("b"))
+    executor.runCurrent()
+
+    XCTAssertEqual(built.value, ["b"], "the replaced event's sequence is never built")
+    XCTAssertEqual(store.state.responses, ["b"])
   }
 
   func test_an_AsyncStream_effect_delivers_yielded_values_in_runCurrent() async {
