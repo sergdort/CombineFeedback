@@ -4,17 +4,9 @@ import Combine
 final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input == State, S.Failure == Never {
   struct QueueState {
     var events: [(Event, Token)] = []
-    /// Events from other threads that no drain may see yet. Used only when
-    /// `drainsOnMainThread` is set. See `process(_:for:)`.
-    var pending: [(Event, Token)] = []
     var isOuterLifetimeEnded = false
     var hasEvents: Bool {
       events.isEmpty == false && isOuterLifetimeEnded == false
-    }
-
-    mutating func admitPending() {
-      events.append(contentsOf: pending)
-      pending.removeAll()
     }
   }
 
@@ -31,11 +23,6 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   private let reducer: Reducer<State, Event>
   private let feedbacks: [Feedback<State, Event>]
   private let sink: S
-  /// When `true`, only the main thread drains the loop. An event that arrives
-  /// on another thread waits in `pending` until the next outer drain on the
-  /// main thread starts. Only `CombineFeedbackTest` sets this, through
-  /// `Store`'s testing SPI.
-  private let drainsOnMainThread: Bool
   private let effectExecutor: (any TaskExecutor)?
   private lazy var eventConsumer = FeedbackEventConsumer<Event>(
     process: { [weak self] event, token in self?.process(event, for: token) },
@@ -47,7 +34,6 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     feedbacks: [Feedback<State, Event>],
     sink: S,
     reducer: Reducer<State, Event>,
-    drainsOnMainThread: Bool,
     effectExecutor: (any TaskExecutor)?
   ) {
     self.effectExecutor = effectExecutor
@@ -55,7 +41,6 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     self.feedbacks = feedbacks
     self.sink = sink
     self.reducer = reducer
-    self.drainsOnMainThread = drainsOnMainThread
   }
 
   func bootstrap() {
@@ -86,48 +71,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   }
 
   private func process(_ event: Event, for token: Token) {
-    if drainsOnMainThread {
-      processDrainingOnMainThread(event, for: token)
-    } else {
-      enqueue(event, for: token)
-      drainIfPossible()
-    }
-  }
-
-  /// The test store's path (`drainsOnMainThread` is `true`). `Store` never
-  /// takes it.
-  ///
-  /// An event from another thread waits in `pending`, so a drain that is
-  /// already running never sees it. It stays in the queue state, so
-  /// `dequeueAllEvents(for:)` still removes it if its source is cancelled.
-  private func processDrainingOnMainThread(_ event: Event, for token: Token) {
-    guard Thread.isMainThread else {
-      queueLock.withLock { queue.pending.append((event, token)) }
-      let request = MainThreadDrain(floodgate: self)
-      DispatchQueue.main.async { request.floodgate?.admitPendingAndDrain() }
-      return
-    }
-    // On this path only the main thread takes `reducerLock`, and it holds the
-    // lock while it bootstraps or drains. So a failed `try` means this event
-    // comes from a feedback inside that drain: append it and let the running
-    // drain reduce it. A successful `try` starts an outer drain: admit the
-    // events that arrived before it first, in the order they arrived.
-    let startsDrain = reducerLock.try()
-    queueLock.withLock {
-      if startsDrain { queue.admitPending() }
-      queue.events.append((event, token))
-    }
-    if startsDrain { drainHoldingLock() }
-  }
-
-  /// `reducerLock` and `queue` guard the floodgate's state on every thread, so
-  /// a drain request may cross to the main queue.
-  private struct MainThreadDrain: @unchecked Sendable {
-    weak var floodgate: Floodgate?
-  }
-
-  private func admitPendingAndDrain() {
-    queueLock.withLock { queue.admitPending() }
+    enqueue(event, for: token)
     drainIfPossible()
   }
 
@@ -166,7 +110,6 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   private func dequeueAllEvents(for token: Token) {
     queueLock.withLock {
       queue.events.removeAll(where: { _, t in t == token })
-      queue.pending.removeAll(where: { _, t in t == token })
     }
   }
 

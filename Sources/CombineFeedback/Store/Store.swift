@@ -23,7 +23,6 @@ open class Store<State, Event> {
     self.box = RootStoreBox(
       initial: initial,
       machine: machine,
-      drainsOnMainThread: false,
       effectExecutor: nil
     )
   }
@@ -42,32 +41,6 @@ open class Store<State, Event> {
     self.box = RootStoreBox(
       initial: initial,
       machine: machine,
-      drainsOnMainThread: false,
-      effectExecutor: effects
-    )
-  }
-
-  /// Creates a store whose reducer and feedbacks run only on the main thread.
-  ///
-  /// An event sent from another thread (an `AsyncSequence` observation, for
-  /// example) waits until the next `send` on the main thread starts, or until
-  /// the main queue drains it. So a `send` on the main thread reduces the event
-  /// and starts its feedbacks before it returns, and no event from another
-  /// thread reduces while it runs.
-  ///
-  /// This is for `CombineFeedbackTest` only. The public initializer creates a
-  /// store that drains on the thread that sends the event.
-  @_spi(Testing)
-  public init<M: StateMachine>(
-    initial: State,
-    machine: M,
-    drainsOnMainThread: Bool,
-    effects: (any TaskExecutor)? = nil
-  ) where M.State == State, M.Event == Event {
-    self.box = RootStoreBox(
-      initial: initial,
-      machine: machine,
-      drainsOnMainThread: drainsOnMainThread,
       effectExecutor: effects
     )
   }
@@ -119,8 +92,7 @@ open class Store<State, Event> {
 /// - `send(event:)` goes through `Feedback.input`, whose `Floodgate` queues events
 ///   behind two `NSLock`s: one for the queue, one for the drain. Reduction is
 ///   exclusive per drain, so concurrent sends from any number of threads are
-///   ordered, never dropped and
-///   never reduced concurrently.
+///   ordered, never dropped and never reduced concurrently.
 ///
 /// Everything else is compiler-checked. Scope projections and event transforms
 /// are `@Sendable`, so the compiler diagnoses closures that capture

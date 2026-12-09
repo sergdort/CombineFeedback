@@ -67,13 +67,13 @@ store.state                                             // the current state
   production `Store`. Prefer the default.
 - `wait` completes the **instant** the loop reaches a matching state — with
   immediate mocks that's microseconds.
-- `TestStore` is `@MainActor`, and it reduces events only on the main thread.
-  When `send` returns, the loop has reduced the event and started its
-  feedbacks. An event from another thread (an `AsyncSequence` observation, for
-  example) never reduces while a `send` runs. It reduces at the start of the
-  next `send`, or when the test suspends at an `await`. So no event reduces
-  between two lines of synchronous test code, and a read of `state` right
-  after `send` does not see an answer that arrived during that `send`.
+- `TestStore` reduces an event on the thread that sends it, like a production
+  `Store`. Its effects run on the test's thread inside `runCurrent()`. So when
+  `send` returns, the loop has reduced the event and started its feedbacks, and
+  no event reduces between two lines of synchronous test code.
+- A Combine feedback that emits on another thread (`receive(on:)`, a timer)
+  breaks those rules. Inject its scheduler, and pass `ImmediateScheduler` or a
+  test scheduler in tests.
 - `timeout` defaults to **100ms** and is per-call overridable. A passing test
   never spends it; the timeout only fires when a machine never arrives (a real
   bug), reporting a failure at the call site.

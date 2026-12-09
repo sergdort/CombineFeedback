@@ -18,7 +18,6 @@ internal class RootStoreBox<State, Event>: StoreBoxBase<State, Event> {
   init<M: StateMachine>(
     initial: State,
     machine: M,
-    drainsOnMainThread: Bool,
     effectExecutor: (any TaskExecutor)?
   ) where M.State == State, M.Event == Event {
     let input = Feedback<State, Event>.input
@@ -29,7 +28,6 @@ internal class RootStoreBox<State, Event>: StoreBoxBase<State, Event> {
       initial: initial,
       reduce: resolved.reducer,
       feedbacks: resolved.feedbacks.appending(input.feedback),
-      drainsOnMainThread: drainsOnMainThread,
       effectExecutor: effectExecutor
     )
     .sink(receiveValue: { [subject] state in

@@ -10,8 +10,7 @@ public extension Publishers {
     return Publishers.FeedbackLoop(
       initial: initial,
       reduce: resolved.reducer,
-      feedbacks: resolved.feedbacks,
-      drainsOnMainThread: false
+      feedbacks: resolved.feedbacks
     )
     .eraseToAnyPublisher()
   }

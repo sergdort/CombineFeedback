@@ -1,5 +1,5 @@
 import Combine
-@_spi(Testing) import CombineFeedback
+import CombineFeedback
 import CustomDump
 import Foundation
 import IssueReporting
@@ -19,26 +19,19 @@ import IssueReporting
 /// Drives a state machine for testing: send events, then `wait` for the state
 /// the user would observe.
 ///
-/// The test store reduces events only on the main thread, so it is isolated to
-/// the main actor. Events from observations and effects that finish on other
-/// threads wait until the next `send` starts, or until the main queue runs
-/// when the test suspends. This gives three rules that hold in every test:
+/// The test store runs its async effects on `effects`, so they make progress only inside
+/// `runCurrent()`, on the test's thread. Like a production `Store`, it reduces an event on the
+/// thread that sends it. When every event comes from the test, from a synchronous feedback, or
+/// from an effect on the test executor, three rules hold:
 ///
-/// - When `send` returns, the loop has reduced the event and started its
-///   feedbacks. Events that the feedbacks send synchronously have also reduced.
-/// - An event from another thread never reduces while a `send` runs. It
-///   reduces at the start of the next `send`, before that `send`'s event, or
-///   at an `await`.
+/// - When `send` returns, the loop has reduced the event and started its feedbacks. Events
+///   that the feedbacks send synchronously have also reduced.
+/// - When `runCurrent()` returns, every ready effect has run until it waits again, and every
+///   event it sent has reduced.
 /// - No event reduces between two lines of synchronous test code.
 ///
-/// So a read of `state` right after `send` sees the result of that `send` and
-/// of the events that arrived before it. If an earlier effect can still answer,
-/// its answer may or may not have arrived: read through `wait` instead.
-///
-/// A production `Store` reduces an event on the thread that sends it. Every
-/// order of events the test store produces is also an order that production
-/// can produce, unless a feedback blocks the main thread until another
-/// thread's event arrives.
+/// A Combine feedback that emits on another thread breaks these rules. Inject its scheduler,
+/// and pass `ImmediateScheduler` or a test scheduler in tests.
 @MainActor
 public final class TestStore<State, Event> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
@@ -71,7 +64,8 @@ public final class TestStore<State, Event> {
     machine: M,
     effects: TestEffectExecutor? = TestEffectExecutor()
   ) where M.State == State, M.Event == Event {
-    let store = Store(initial: initial, machine: machine, drainsOnMainThread: true, effects: effects)
+    let store = effects.map { Store(initial: initial, machine: machine, effects: $0) }
+      ?? Store(initial: initial, machine: machine)
     self.effects = effects ?? TestEffectExecutor()
     self.store = store
     store.publisher.sink { [recorder] state in
@@ -108,7 +102,7 @@ public final class TestStore<State, Event> {
   /// state the machine passed through is still observable, and sequential
   /// `wait`s consume waypoints in order.
   ///
-  /// Each `Task.yield()` lets the main queue reduce events from other threads.
+  /// Each turn runs the ready effects, then yields so work on other executors can finish.
   /// On success this returns as soon as a state matches (microseconds with
   /// immediate mocks). The full timeout only elapses when the machine never
   /// arrives — i.e. a real bug — at which point an issue is reported at the
@@ -187,7 +181,7 @@ public final class TestStore<State, Event> {
 
 /// Minimal mutex wrapper for the trajectory recorder. The store's publisher
 /// sink is a nonisolated closure, so the recorder does not rely on the main
-/// actor even though the test store only drains on the main thread.
+/// actor.
 private final class Locked<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var _value: Value
