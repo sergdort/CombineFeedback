@@ -112,6 +112,27 @@ private func eventSequenceMachine(_ built: Progress) -> some StateMachine<Effect
   }
 }
 
+/// Each lane records the value it calls its async closure for, and the closure answers that value.
+private func changeClosureMachine(_ called: Progress) -> some StateMachine<EffectState, EffectEvent> {
+  Machine {
+    effectReducer()
+    OnChange<EffectState, EffectEvent, String>(of: \.request) { request async in
+      called.mark(request)
+      return .response(request)
+    }
+  }
+}
+
+private func eventClosureMachine(_ called: Progress) -> some StateMachine<EffectState, EffectEvent> {
+  Machine {
+    effectReducer()
+    OnEvent<EffectState, EffectEvent, String?>(\.setRequest) { request async in
+      called.mark(request ?? "nil")
+      return .response(request ?? "nil")
+    }
+  }
+}
+
 private func answer(_ request: String) -> AsyncStream<EffectEvent> {
   AsyncStream { continuation in
     continuation.yield(.response(request))
@@ -330,6 +351,32 @@ final class TestEffectExecutorTests: XCTestCase {
     executor.runCurrent()
 
     XCTAssertEqual(built.value, ["b"], "the replaced event's sequence is never built")
+    XCTAssertEqual(store.state.responses, ["b"])
+  }
+
+  func test_onChange_calls_no_async_closure_for_a_value_replaced_before_its_job_runs() {
+    let called = Progress()
+    let executor = TestEffectExecutor()
+    let store = Store(initial: EffectState(), machine: changeClosureMachine(called), effects: executor)
+
+    store.send(event: .setRequest("a"))
+    store.send(event: .setRequest("b"))
+    executor.runCurrent()
+
+    XCTAssertEqual(called.value, ["b"], "the replaced value's closure is never called")
+    XCTAssertEqual(store.state.responses, ["b"])
+  }
+
+  func test_onEvent_calls_no_async_closure_for_an_event_replaced_before_its_job_runs() {
+    let called = Progress()
+    let executor = TestEffectExecutor()
+    let store = Store(initial: EffectState(), machine: eventClosureMachine(called), effects: executor)
+
+    store.send(event: .setRequest("a"))
+    store.send(event: .setRequest("b"))
+    executor.runCurrent()
+
+    XCTAssertEqual(called.value, ["b"], "the replaced event's closure is never called")
     XCTAssertEqual(store.state.responses, ["b"])
   }
 

@@ -226,7 +226,8 @@ public struct OnChange<State, Event, Value>: StateMachine {
   }
 
   /// Latest-wins: a new value cancels the running task, drops its result, and starts the new task
-  /// at once, with no wait. See ``OnChange``.
+  /// at once, with no wait. A value replaced before its job runs never calls `effect`.
+  /// See ``OnChange``.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     of projection: @escaping (State) -> Value,
@@ -238,7 +239,8 @@ public struct OnChange<State, Event, Value>: StateMachine {
   }
 
   /// Latest-wins: a new value cancels the running task, drops its result, and starts the new task
-  /// at once, with no wait. See ``OnChange``.
+  /// at once, with no wait. A value replaced before its job runs never calls `effect`.
+  /// See ``OnChange``.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     of projection: @escaping (State) -> Value?,
@@ -340,7 +342,8 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
   }
 
   /// Latest-wins: a new matching event cancels the running task, drops its result, and starts the
-  /// new task at once, with no wait. See ``OnEvent``.
+  /// new task at once, with no wait. An event replaced before its job runs never calls `effect`.
+  /// See ``OnEvent``.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
@@ -565,6 +568,12 @@ struct TaskPublisher<Output>: Publisher {
         return
       }
       self.handle = Task(executorPreference: executor) { [self] in
+        // A job cancelled before it runs never calls its closure: a newer value replaced it,
+        // or the store went away.
+        guard !Task.isCancelled else {
+          subscriber.receive(completion: .finished)
+          return
+        }
         let result = await work()
         // `cancel()` cancels this task, so `Task.isCancelled` covers a cancel
         // that arrives while `work()` is suspended. The lock above only closes
