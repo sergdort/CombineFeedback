@@ -57,8 +57,8 @@ Primitives to expect:
 
 - `TestStore`: wraps the real `Store` and feedback loop.
 - `send`: drives the loop exactly as production would.
-- `wait`: suspends until a state predicate holds. The default timeout is short
-  (about 100 ms, real time) and the failure is reported at the call site.
+- `runCurrent`: runs every ready effect until each one waits again, and reduces
+  every event they sent. There is no `wait`, no timeout, and no polling.
 - `state`: the current state.
 - The reducer can be exposed as a property, so a test can call it directly and
   synchronously.
@@ -95,8 +95,8 @@ brevity. If the app resolves dependencies another way — a dependency container
 property wrapper, an overridable global — substitute the double through *that*
 mechanism instead; the skill is agnostic to how injection happens.
 
-`wait` completes the **instant** the predicate holds; the timeout only elapses when
-a machine never arrives — a real bug — and then reports a failure at the call site.
+A test has one shape: `send`, then `runCurrent`, then assert on `state`. The test
+decides when effects run, so the state it reads is always the same.
 
 ## TestStore Workflow
 
@@ -114,8 +114,8 @@ a machine never arrives — a real bug — and then reports a failure at the cal
 - A gate `release()`, a `TestClock.advance`, and an `AsyncStream` yield only make a task
   ready. Call `runCurrent()` after each one.
 - `runCurrent()` is pure: no `Task.yield()`, no main-queue flush. It does not wait for work
-  on other executors (a real DB queue, an actor with a custom executor). Use
-  `wait(until:)` only for that work.
+  on other executors (a real DB queue, an actor with a custom executor). `TestStore`
+  does not support that work (see "What TestStore Does Not Support").
 - Machine contracts are nonisolated and `async`, or return streams: navigation closures,
   dependency protocols. A caller that needs the main actor marks its own closure
   `@MainActor`. Implementations that need the main thread hop inside themselves. Test
@@ -133,17 +133,31 @@ because effects may run on another thread.
 
 ### Ordered Waypoints When Order Is A Requirement
 
-Sequential `wait`s enforce order. Pin only the states that are genuine
-requirements ("a spinner must show before data"); unnamed intermediate states
-stay invisible and refactorable.
+A waiting state (a spinner) is the state between `send` and `runCurrent`: the effect
+has not run yet. Assert it right after `send`, then call `runCurrent` and assert the
+result. To stop an effect in the middle of its work, give the fake a gate. Pin only
+the states that are genuine requirements ("a spinner must show before data");
+unnamed intermediate states stay invisible and refactorable.
 
 ### Time
 
 For debounce, throttle, and polling, the test must control time.
-`TestStore` is clock-agnostic. The machine takes a scheduler or clock
-as a dependency. In the test, supply a controllable one and advance it **before**
-you await. A `wait` suspends the test, so an `advance` written after it never
-runs and the wait times out.
+The machine takes a clock as a dependency. In the test, supply a test clock (for
+example `TestClock`). Call `runCurrent` first, so the effect starts and sleeps on the
+clock. Then advance the clock, and call `runCurrent` again to run the effect.
+
+### What TestStore Does Not Support
+
+`TestStore` supports only work that stays on its effect executor. `runCurrent` does
+not wait for work that leaves it, and there is no other way to wait:
+
+- a `@MainActor` effect, or an effect that calls a `@MainActor` closure;
+- an actor with its own executor;
+- an unstructured task (it does not inherit the executor);
+- a callback on a real queue, a timer, or real I/O.
+
+Do not test that work through `TestStore`. Put it behind a nonisolated, `async`
+contract of the machine and pass a fake that answers on the calling thread.
 
 ## What To Test
 
@@ -163,7 +177,7 @@ runs and the wait times out.
 - **Every intermediate transition** that is not itself a requirement. That
   couples the test to the implementation path and breaks on refactor.
 - **Feedback internals or scheduling mechanics.** Assert the observable
-  destination, not how many times a publisher ticked.
+  destination, not how many times a feedback saw a state.
 - **Impossible states the type system already prevents.** If the model makes a
   state unrepresentable, no test is needed for it.
 - **Real network, disk, or wall-clock time.** Mock the dependency; control the
@@ -171,15 +185,11 @@ runs and the wait times out.
 
 ## Failure Diagnostics
 
-When a predicate is never satisfied before the timeout, `wait` reports a failure
-**at the call site** with the last state and the **observed trajectory**, so it is
-clear where the machine got stuck. The reference file shows the message.
-
-A stuck `wait` almost always means one of: the mock never returns, the feedback
-is wired to the wrong state or event, or time was not advanced. Read the
-trajectory before changing the test — it usually names the bug.
-
-Swift has one more cause, a compiler bug in Swift 6.4. `references/swift.md` describes it.
+`runCurrent` never waits, so a wrong state fails the assertion at once. A state
+that did not change almost always means one of: the feedback is wired to the wrong
+state or event, the effect waits for a gate or a clock that the test did not move,
+or the effect left the effect executor (see "What TestStore Does Not Support").
+Fix the wiring or the fake. Do not add a delay, a yield, or a polling loop.
 
 ## Required Output Shape
 
@@ -193,14 +203,15 @@ exposed for direct invocation (or needs to be).
 
 ### Tier 2 — Destination Scenarios
 
-For each scenario: the event(s) sent, the destination predicate to `wait` for,
-and the state assertions afterward.
+For each scenario: the event(s) sent, each `runCurrent` (with the gate release or
+clock advance before it), and the state assertions afterward.
 
 ```text
 Scenario: first page loads
 - send: .fetchNext
-- wait: status == .idle && !movies.isEmpty
-- assert: movies == [Movie(id: 1)]
+- assert: status == .loading
+- runCurrent
+- assert: status == .idle, movies == [Movie(id: 1)]
 ```
 
 ### Mocks And Spies
@@ -215,7 +226,7 @@ save: succeeds; assert called with the loaded movies.
 
 ### Time Control
 
-State whether the machine needs a test scheduler or clock, and where it is
+State whether the machine needs a test clock, and where it is
 injected or advanced.
 
 ### Open Verification Questions
@@ -228,8 +239,9 @@ Ask only questions that change what is asserted, such as:
 
 ## Traps To Avoid
 
-- `sleep`/`wait(for:)`-style fixed delays instead of `wait { ... }` on the store.
-- Using a long timeout to paper over a stuck machine — fix the wiring, not the
-  budget.
+- Fixed delays, `Task.yield()` loops, or polling instead of `runCurrent` — the
+  test then depends on timing.
+- Testing work that leaves the effect executor through `TestStore` — inject a fake
+  that answers on the calling thread.
 - Treating a green Tier 1 reducer test as proof the feature works — feedback
   wiring stays unverified until a Tier 2 test exercises it.

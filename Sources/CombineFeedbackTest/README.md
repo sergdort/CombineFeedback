@@ -1,10 +1,18 @@
 # CombineFeedbackTest
 
-Ergonomic testing for CombineFeedback state machines.
+Testing for CombineFeedback state machines.
 
 `CombineFeedbackTest` drives the **real** `Store` and feedback loop, with
-dependencies mocked through your machine's initializer, and lets you assert by
-**waiting for the state the user would observe**.
+dependencies replaced through your machine's initializer. A test has one shape:
+
+```swift
+store.send(.fetchNext)          // 1. send an event
+await store.runCurrent()        // 2. run the effects
+#expect(store.state.movies == [Movie(id: 1)])   // 3. read the state
+```
+
+There is no polling, no timeout, and no predicate to wait for. The test decides
+when effects run, so the state it reads is always the same.
 
 ## Philosophy: test the destination, not the journey
 
@@ -41,42 +49,43 @@ Add the product to your test target:
 ```swift
 let store = TestStore(initial: State, machine: SomeMachine)
 
-store.send(_ event: Event)                              // reduce the event, queue its effects
-await store.runCurrent()                                // run every ready effect until each one waits
-await store.wait(timeout:until:) { state in Bool }      // suspend until work on another executor lands
-store.state                                             // the current state
+store.send(_ event: Event)      // reduce the event, queue its effects
+await store.runCurrent()        // run every ready effect until each one waits
+store.state                     // the current state
+store.effects                   // the TestEffectExecutor that runs the effects
+store.store                     // the production Store, for example to scope it
 ```
 
 - **Effects run only in `runCurrent()`.** A `TestStore` owns a `TestEffectExecutor`, a
   serial, manual executor. `send` reduces the event and queues the effects it starts; it
   does not run them. `runCurrent()` runs every ready effect until each one waits again
-  (on a gate, a clock sleep, a stream) and reduces every event they sent. After it
-  returns, a plain `#expect(store.state ...)` is safe: no polling, no yielding.
-  A gate release, a `TestClock.advance`, or an `AsyncStream` yield only makes a task ready;
-  the test calls `runCurrent()` to run it.
-- `runCurrent()` is pure. It never gives the main actor a turn and never waits for other
-  executors. So keep machine contracts (navigation closures, dependency protocols)
-  **nonisolated** and `async`, or return streams. An effect that calls a `@MainActor`
-  closure leaves the test executor and does not finish inside `runCurrent()`. The caller
-  that needs the main actor marks its own closure `@MainActor`, and test fakes stay
-  nonisolated (`Sendable` class with a lock, `@Sendable` closures). Closures you write in a
-  `@MainActor` test inherit `@MainActor` unless the parameter type is `@Sendable`.
-- Use `wait` only for work on other executors (a real DB queue, an actor with a custom
-  executor). It pumps the test executor too, so it also works in a mixed test.
-- `TestStore(initial:machine:effects: nil)` starts effects on the global executor like a
-  production `Store`. Prefer the default.
-- `wait` completes the **instant** the loop reaches a matching state — with
-  immediate mocks that's microseconds.
-- `TestStore` reduces an event on the thread that sends it, like a production
-  `Store`. Its effects run on the test's thread inside `runCurrent()`. So when
-  `send` returns, the loop has reduced the event and started its feedbacks, and
-  no event reduces between two lines of synchronous test code.
-- An effect that waits for another thread (a timer, a callback queue, an actor
-  with its own executor) breaks those rules. Inject that dependency, and pass a
-  nonisolated fake that answers at once in tests.
-- `timeout` defaults to **100ms** and is per-call overridable. A passing test
-  never spends it; the timeout only fires when a machine never arrives (a real
-  bug), reporting a failure at the call site.
+  (on a gate, a clock sleep, a stream) and reduces every event they sent. Effects that
+  those events start run too. After it returns, a plain `#expect(store.state ...)` is safe.
+- **`send` is synchronous.** `TestStore` reduces an event on the thread that sends it, like
+  a production `Store`. When `send` returns, the loop has reduced the event and started its
+  feedbacks. Events that synchronous feedbacks send have also reduced. No event reduces
+  between two lines of synchronous test code.
+- **A gate release, a clock advance, or an `AsyncStream` yield only makes a task ready.**
+  Call `runCurrent()` after each one to run it.
+- **`runCurrent()` is pure.** It never gives the main actor a turn and never waits for
+  other executors.
+
+## What `TestStore` does not support
+
+`TestStore` supports only work that stays on its effect executor. It has no way to
+wait for work that leaves the executor, so a test of such work cannot be
+deterministic:
+
+| Work | Why it leaves the executor | What to do |
+|---|---|---|
+| A `@MainActor` effect, or an effect that calls a `@MainActor` closure | The main actor has its own executor, and the test holds it | Keep machine contracts nonisolated and `async`. The caller that needs the main actor marks its own closure `@MainActor` in production; the test passes a nonisolated fake |
+| An actor with a custom executor | The same | Inject it behind a protocol and pass a fake |
+| An unstructured `Task {}` or `Task.detached` inside an effect or a dependency | It does not inherit the effect executor (SE-0417) | Do the work in the effect itself, or in a structured child task |
+| A callback on a real queue, a timer, real I/O | Another thread answers at an unknown time | Inject the dependency and pass a fake that answers on the calling thread |
+
+Closures that you write in a `@MainActor` test inherit `@MainActor` unless the
+parameter type is `@Sendable`. Make fakes nonisolated: a `Sendable` class with a
+lock, or `@Sendable` closures.
 
 ## A worked example
 
@@ -84,52 +93,53 @@ A fetch + pagination machine, with `fetch` mocked through the initializer:
 
 ```swift
 struct Movies: StateMachine {
-  let fetch: (Int) async throws -> [Movie]
+  let fetch: @Sendable (Int) async throws -> [Movie]
   // ... State (idle / loading / loaded), Event, reducer, OnChange(of: \.nextPage) ...
 }
 
-func test_appearing_loads_movies() async {
+@Test @MainActor
+func appearingLoadsMovies() async {
   let store = TestStore(
     initial: Movies.State(),
     machine: Movies(fetch: { page in [Movie(id: page)] })   // immediate mock
   )
 
   store.send(.fetchNext)
-  await store.wait { $0.status == .idle && !$0.movies.isEmpty }
+  await store.runCurrent()
 
-  XCTAssertEqual(store.state.movies, [Movie(id: 1)])
+  #expect(store.state.status == .idle)
+  #expect(store.state.movies == [Movie(id: 1)])
 }
 ```
 
-No `State: Equatable` requirement is imposed by the framework — `wait` works on
-a predicate. (You'll often want `Equatable` for your own `XCTAssertEqual`.)
+The framework needs no `State: Equatable`. You will often want it for your own
+assertions.
 
 ## Three ways to test
 
-The journey-states you care about are simply destinations you choose to `wait`
-for. How many you pin is the only difference between these styles.
-
-### 1. Destination — assert the end state
+### 1. Destination: assert the end state
 
 ```swift
 store.send(.fetchNext)
-await store.wait { $0.status == .idle && !$0.movies.isEmpty }
+await store.runCurrent()
+#expect(store.state.movies == [Movie(id: 1)])
 ```
 
-### 2. Ordered waypoints — pin the states that are real requirements
+### 2. Waiting states: read the state between `send` and `runCurrent()`
 
-Sequential `wait`s enforce order; intermediate states you don't name stay
-invisible and refactorable. Useful when "show a spinner before data" is a
-genuine requirement:
+A state that the machine leaves when an effect answers (a spinner) is the state
+right after `send`. The effect has not run yet, so the read has no race:
 
 ```swift
 store.send(.fetchNext)
-await store.wait { $0.status == .loading }   // the spinner must appear...
-await store.wait { $0.status == .idle }      // ...before data lands
+#expect(store.state.status == .loading)   // the spinner must appear...
 
-store.send(.retry)
-await store.wait { $0.status == .idle && !$0.movies.isEmpty }
+await store.runCurrent()
+#expect(store.state.status == .idle)      // ...before data lands
 ```
+
+To hold an effect in the middle of its work, give the fake a gate. Release the
+gate, then call `runCurrent()`.
 
 ### 3. Asserting side effects
 
@@ -143,58 +153,46 @@ let store = TestStore(
 )
 
 store.send(.fetchNext)
-await store.wait { $0.status == .idle }
-XCTAssertEqual(calls.value, 1)   // debounced/deduped exactly once
+await store.runCurrent()
+#expect(calls.value == 1)   // fetched exactly once
 ```
 
-## How `wait` reports failures
+## Time and clocks
 
-When a predicate is never satisfied before `timeout`, `wait` reports a test
-issue **at the call site** via
-[swift-issue-reporting](https://github.com/pointfreeco/swift-issue-reporting),
-so it surfaces natively in both **XCTest** and **Swift Testing** — no `try`
-required. The message includes the last state and the **observed trajectory**
-(rendered with [swift-custom-dump](https://github.com/pointfreeco/swift-custom-dump)),
-so you can see where the machine got stuck:
-
-```
-wait(until:) timed out after 100ms — predicate never satisfied.
-  Last state: Movies.State(status: .loading, movies: [])
-  Observed trajectory:
-    Movies.State(status: .idle, movies: [])
-    Movies.State(status: .loading, movies: [])   ← stuck here; the mock never resolved?
-```
-
-The trajectory is recorded only for diagnostics; it never affects a passing
-test.
-
-## Time, schedulers and clocks
-
-`TestStore` is **clock-agnostic** — controlling time is your concern, not the
-framework's. For debounce / throttle / polling, inject a scheduler or clock
-through the machine's initializer and advance it in the test:
+Time is a dependency of the machine. For debounce, throttle, and polling, inject
+a clock through the machine's initializer. In the test, pass a test clock (for
+example `TestClock` from swift-clocks), advance it, then call `runCurrent()`:
 
 ```swift
-let scheduler = DispatchQueue.test          // from combine-schedulers
-let store = TestStore(
-  initial: Search.State(),
-  machine: Search(fetch: ..., scheduler: scheduler.eraseToAnyScheduler())
-)
+let clock = TestClock()
+let store = TestStore(initial: Search.State(), machine: Search(fetch: ..., clock: clock))
 
 store.send(.queryChanged("sw"))
-store.send(.queryChanged("swift"))
-scheduler.advance(by: .milliseconds(300))   // advance BEFORE you await...
-await store.wait { $0.results.isEmpty == false }   // ...or wait parks before time moves
+await store.runCurrent()                        // the effect starts and sleeps on the clock
+#expect(store.state.results.isEmpty)
+
+await clock.advance(by: .milliseconds(300))     // the sleep ends: the effect is ready
+await store.runCurrent()                        // the effect runs to its end
+#expect(store.state.results == ["swift"])
 ```
 
-> **Order matters:** advance the scheduler *before* `await store.wait(...)`. A
-> `wait` suspends the test, so any `advance` written after it never runs and the
-> wait will simply time out.
+> **Order matters:** call `runCurrent()` before you advance the clock. An effect
+> that has not started has not asked the clock to sleep, so the advance does not
+> reach it.
+
+## When a test fails
+
+`runCurrent()` never waits, so a wrong state shows as a failed assertion at once.
+The usual causes:
+
+- The feedback observes the wrong state or event, so the effect never starts.
+- The effect waits for something the test did not provide: a gate that is not
+  released, a clock that is not advanced, a stream that did not yield.
+- The effect left the executor (see "What `TestStore` does not support").
+  `store.effects.pendingJobCount` is 0, but the state did not change.
 
 ## Notes
 
-- The timeout default (100ms) is generous enough to absorb executor jitter on
-  loaded CI while still failing fast on a genuinely stuck machine. Bump it
-  per-call if needed.
-- `TestStore` is `Sendable` and drives the production `Store`, so anything you
-  can express in production you can test here.
+- `TestStore` is `@MainActor`. It drives the production `Store`, so anything that
+  stays on the effect executor in production can be tested here.
+- To record every state, add a listener: `store.store.observe { states.append($0) }`.

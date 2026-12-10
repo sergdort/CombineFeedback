@@ -26,12 +26,13 @@ final class MoviesTestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.wait { $0.status == .idle && !$0.movies.isEmpty }
+    await store.runCurrent()
 
+    XCTAssertEqual(store.state.status, .idle)
     XCTAssertEqual(store.state.movies, [movie(10)])
   }
 
-  // Sequential waypoints (style 3) on the real machine — paginate twice.
+  // Paginate twice on the real machine.
   func test_pagination_appends_in_order() async throws {
     let store = TestStore(
       initial: Movies.State(batch: .empty(), movies: [], status: .idle),
@@ -41,10 +42,12 @@ final class MoviesTestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.wait { $0.movies == [movie(1)] }
+    await store.runCurrent()
+    XCTAssertEqual(store.state.movies, [movie(1)])
 
     store.send(.fetchNext)
-    await store.wait { $0.movies == [movie(1), movie(2)] }
+    await store.runCurrent()
+    XCTAssertEqual(store.state.movies, [movie(1), movie(2)])
   }
 
   // Failure -> retry -> loaded. The destination is asserted, not the path.
@@ -61,10 +64,15 @@ final class MoviesTestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.wait { if case .failed = $0.status { return true } else { return false } }
+    await store.runCurrent()
+    guard case .failed = store.state.status else {
+      return XCTFail("expected a failed status, got \(store.state.status)")
+    }
 
     store.send(.retry)
-    await store.wait { $0.status == .idle && $0.movies == [movie(10)] }
+    await store.runCurrent()
+    XCTAssertEqual(store.state.status, .idle)
+    XCTAssertEqual(store.state.movies, [movie(10)])
   }
 }
 

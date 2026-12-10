@@ -13,7 +13,8 @@ import Synchronization
 ///
 /// `runCurrent()` does not wait for work on other executors: a `@MainActor` call, an actor
 /// with a custom executor, or a real queue. The task resumes on this executor when that work
-/// ends. The test then calls `runCurrent()` again, or waits with `TestStore.wait(until:)`.
+/// ends, and a later `runCurrent()` runs it. A test cannot know when that work ends, so
+/// `TestStore` does not support it: keep effects on this executor.
 public final class TestEffectExecutor: TaskExecutor, Sendable {
   private let jobs = Mutex<[UnownedJob]>([])
 

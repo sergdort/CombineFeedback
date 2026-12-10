@@ -1,28 +1,16 @@
 import CombineFeedback
-import CustomDump
-import Foundation
-import IssueReporting
-import Synchronization
 
-// MARK: - A TestStore-like facility for CombineFeedback state machines.
-//
-// Philosophy: test the destination, not the journey. You drive the real Store +
-// real feedback loop, mock dependencies through the machine's initializer, and
-// assert by waiting for a state predicate. The (event ->) state trajectory is
-// recorded only for failure diagnostics; it never touches a passing test.
-//
-// Deliberately omitted for now (additive, non-breaking when added later):
-//   - full-history / snapshot assertion
-//   - in-flight effect leak detection
-//   - controllable clocks (time is the consumer's concern: inject a scheduler)
-
-/// Drives a state machine for testing: send events, then `wait` for the state
-/// the user would observe.
+/// Drives a state machine in a test: send an event, run the effects, then read the state.
 ///
-/// The test store runs its async effects on `effects`, so they make progress only inside
-/// `runCurrent()`, on the test's thread. Like a production `Store`, it reduces an event on the
-/// thread that sends it. When every event comes from the test, from a synchronous feedback, or
-/// from an effect on the test executor, three rules hold:
+/// ```swift
+/// store.send(.fetchNext)
+/// await store.runCurrent()
+/// #expect(store.state.movies == [Movie(id: 1)])
+/// ```
+///
+/// The test store runs the real `Store` and its feedbacks. Its async effects run on `effects`,
+/// so they make progress only inside `runCurrent()`, on the test's thread. Like a production
+/// `Store`, it reduces an event on the thread that sends it. Three rules hold:
 ///
 /// - When `send` returns, the loop has reduced the event and started its feedbacks. Events
 ///   that the feedbacks send synchronously have also reduced.
@@ -30,8 +18,14 @@ import Synchronization
 ///   event it sent has reduced.
 /// - No event reduces between two lines of synchronous test code.
 ///
-/// An effect that leaves the test executor breaks these rules: a `@MainActor` step, an actor with
-/// its own executor, or a callback on a real queue. Read the state with `wait(until:)` then.
+/// Time is a dependency of the machine. Inject a clock, advance it in the test, then call
+/// `runCurrent()`.
+///
+/// The test store does not support work that leaves the effect executor: a `@MainActor`
+/// effect, an actor with its own executor, an unstructured `Task`, a callback on a real queue,
+/// or real I/O. `runCurrent()` does not wait for that work, and the test store has no other
+/// way to wait. Keep the contracts of the machine nonisolated, and pass fakes that answer on
+/// the thread that calls them.
 @MainActor
 public final class TestStore<State: Sendable, Event: Sendable> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
@@ -40,31 +34,16 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// The executor that runs this store's async effects. Nothing runs until `runCurrent()`.
   public let effects: TestEffectExecutor
 
-  /// Every state the loop has emitted, plus how far `wait` has consumed it.
-  ///
-  /// `wait` matches against this recorded trajectory rather than the
-  /// instantaneous `store.state`, so a state the machine only *passed through*
-  /// (a spinner between idle and loaded) is still observable even if the effect
-  /// executor replaced it before `wait` ran. Sequential `wait`s advance the
-  /// cursor, which makes ordered waypoints deterministic regardless of
-  /// scheduling.
-  private let trajectory = Trajectory<State>()
-  private let observation: StoreObservation
-
   /// Creates a test store whose async effects run on `effects`, a new executor by default.
   ///
-  /// Effects do not run until the test calls `runCurrent()`. Pass `effects: nil` to start
-  /// them on the global executor, as a production `Store` does, and read state with `wait`.
+  /// Effects do not run until the test calls `runCurrent()`.
   public init<M: StateMachine>(
     initial: State,
     machine: M,
-    effects: TestEffectExecutor? = TestEffectExecutor()
+    effects: TestEffectExecutor = TestEffectExecutor()
   ) where M.State == State, M.Event == Event {
-    let store = effects.map { Store(initial: initial, machine: machine, effects: $0) }
-      ?? Store(initial: initial, machine: machine)
-    self.effects = effects ?? TestEffectExecutor()
-    self.store = store
-    self.observation = store.observe { [trajectory] in trajectory.record($0) }
+    self.effects = effects
+    self.store = Store(initial: initial, machine: machine, effects: effects)
   }
 
   /// The current state of the machine.
@@ -81,108 +60,8 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   ///
   /// After it returns, a plain read of `state` is safe: no polling, no yielding. It is pure:
   /// it never gives the main actor a turn and never waits for other executors (a `@MainActor`
-  /// step, an actor with a custom executor, a real queue). Keep machine contracts nonisolated
-  /// so effects stay on the test executor. Use `wait(until:)` for work on other executors.
+  /// step, an actor with a custom executor, a real queue).
   public func runCurrent() async {
     effects.runCurrent()
-  }
-
-  /// Suspends until some state the loop has reached satisfies `predicate`, or
-  /// reports a test failure after `timeout`.
-  ///
-  /// Matching is against the recorded trajectory from the point the previous
-  /// `wait` left off — not the instantaneous `store.state` — so a transient
-  /// state the machine passed through is still observable, and sequential
-  /// `wait`s consume waypoints in order.
-  ///
-  /// Each turn runs the ready effects, then yields so work on other executors can finish.
-  /// On success this returns as soon as a state matches (microseconds with
-  /// immediate mocks). The full timeout only elapses when the machine never
-  /// arrives — i.e. a real bug — at which point an issue is reported at the
-  /// call site (via swift-issue-reporting, so it surfaces in both XCTest and
-  /// Swift Testing) with the last state and the observed trajectory.
-  public func wait(
-    timeout: TimeInterval = 0.1,
-    fileID: StaticString = #fileID,
-    filePath: StaticString = #filePath,
-    line: UInt = #line,
-    column: UInt = #column,
-    until predicate: (State) -> Bool
-  ) async {
-    let deadline = Date().addingTimeInterval(timeout)
-    while true {
-      if trajectory.consumeMatch(predicate) { return }
-      if Date() >= deadline {
-        let states = trajectory.states
-        reportIssue(
-          Self.timeoutMessage(
-            timeout: timeout,
-            lastState: states.last ?? store.state,
-            trajectory: states
-          ),
-          fileID: fileID,
-          filePath: filePath,
-          line: line,
-          column: column
-        )
-        return
-      }
-      // Run ready effects too, so `wait` also works with the default test executor.
-      effects.runCurrent()
-      await Task.yield()
-    }
-  }
-
-  private static func timeoutMessage(
-    timeout: TimeInterval,
-    lastState: State,
-    trajectory: [State]
-  ) -> String {
-    var out = "wait(until:) timed out after \(Int(timeout * 1000))ms — predicate never satisfied.\n"
-    out += "  Last state: \(dump(lastState))\n"
-    out += "  Observed trajectory:\n"
-    for state in trajectory {
-      out += "    \(dump(state))\n"
-    }
-    return out
-  }
-
-  private static func dump(_ state: State) -> String {
-    var rendered = ""
-    customDump(state, to: &rendered)
-    // Keep each state on a single indented line in the trajectory list.
-    return rendered.replacingOccurrences(of: "\n", with: "\n    ")
-  }
-}
-
-/// The states a loop has emitted, and how far `wait` has read them. The store's observer runs
-/// on the thread that reduces, so the trajectory has its own lock.
-private final class Trajectory<State: Sendable>: Sendable {
-  private struct Record {
-    var states: [State] = []
-    var cursor = 0
-  }
-
-  private let record = Mutex(Record())
-
-  var states: [State] {
-    record.withLock { $0.states }
-  }
-
-  func record(_ state: State) {
-    record.withLock { $0.states.append(state) }
-  }
-
-  /// Scans the trajectory from the cursor forward. If a recorded state matches,
-  /// advances the cursor past it and returns `true`; otherwise leaves the cursor
-  /// in place so newly appended states are considered on the next attempt.
-  func consumeMatch(_ predicate: (State) -> Bool) -> Bool {
-    record.withLock { record in
-      guard let index = record.states[record.cursor...].firstIndex(where: predicate) else {
-        return false
-      }
-      record.cursor = index + 1
-      return true
-    }
   }
 }

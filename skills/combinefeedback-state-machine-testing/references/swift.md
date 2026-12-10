@@ -20,13 +20,17 @@ test target must depend on:
 
 Primitives to expect:
 
-- `TestStore(initial:machine:)`: wraps the real `Store` and feedback loop.
-- `store.send(_ event:)`: drives the loop exactly as production would.
-- `await store.wait(timeout:until:)`: suspends until a state predicate holds;
-  default timeout is short (about 100ms) and fails fast at the call site.
+- `TestStore(initial:machine:)`: wraps the real `Store` and feedback loop. Its effects
+  run on a `TestEffectExecutor`, only inside `runCurrent()`.
+- `store.send(_ event:)`: drives the loop exactly as production would. It reduces the
+  event and queues the effects; it does not run them.
+- `await store.runCurrent()`: runs every ready effect until each one waits again, and
+  reduces every event they sent.
 - `store.state`: the current state.
 - `Reducer` is `public` with `callAsFunction`, so a reducer exposed as a property
   can be invoked directly and synchronously in a test.
+
+There is no `wait`, no timeout, and no predicate to wait for.
 
 ## Two Tiers Of Verification
 
@@ -47,16 +51,18 @@ func test_didLoad_appends_and_returns_to_idle() {
 ### Tier 2: TestStore Destination Tests
 
 ```swift
-func test_fetchNext_loads_movies() async {
+@Test @MainActor
+func fetchNextLoadsMovies() async {
   let store = TestStore(
     initial: Movies.State(),
     machine: Movies(fetch: { page in [Movie(id: page)] })   // immediate stub
   )
 
   store.send(.fetchNext)
-  await store.wait { $0.status == .idle && !$0.movies.isEmpty }
+  await store.runCurrent()
 
-  XCTAssertEqual(store.state.movies, [Movie(id: 1)])
+  #expect(store.state.status == .idle)
+  #expect(store.state.movies == [Movie(id: 1)])
 }
 ```
 
@@ -64,6 +70,28 @@ The example injects the double through the initializer. Use `@Dependency` or ano
 mechanism instead when the app resolves dependencies that way.
 
 ## TestStore Workflow
+
+### runCurrent Rules
+
+```swift
+let gate = AsyncGate()                         // a fake holds the effect here
+let store = TestStore(initial: .init(), machine: Movies(fetch: { page in
+  await gate.wait()
+  return [Movie(id: page)]
+}))
+
+store.send(.fetchNext)
+await store.runCurrent()                       // the effect runs until the gate
+#expect(store.state.status == .loading)
+
+await gate.open()                              // only makes the effect ready
+await store.runCurrent()                       // the effect runs to its end
+#expect(store.state.status == .idle)
+```
+
+Type fakes as `@Sendable` closures or `Sendable` classes. A closure literal written in a
+`@MainActor` test inherits `@MainActor` unless its parameter type is `@Sendable`, and an
+effect that calls it leaves the test executor.
 
 ### Substitute Dependencies With Test Doubles
 
@@ -75,71 +103,58 @@ let store = TestStore(
 )
 
 store.send(.fetchNext)
-await store.wait { $0.status == .idle }
-XCTAssertEqual(calls.value, 1)   // debounced/deduped exactly once
+await store.runCurrent()
+#expect(calls.value == 1)   // fetched exactly once
 ```
 
 ### Ordered Waypoints When Order Is A Requirement
 
+A waiting state such as `.loading` is the state between `send` and `runCurrent()`. The
+effect has not run yet, so the read has no race:
+
 ```swift
 store.send(.fetchNext)
-await store.wait { $0.status == .loading }   // the spinner must appear...
-await store.wait { $0.status == .idle }      // ...before data lands
+#expect(store.state.status == .loading)   // the spinner must appear...
+
+await store.runCurrent()
+#expect(store.state.status == .idle)      // ...before data lands
 ```
 
-A read of `store.state` right after `send` also sees a waiting state such as `.loading`.
-An answer from another thread that arrives during a `send` waits until the next `send`
-or `await`. An answer that arrived before the `send` reduces at its start, as in
-production. So when an earlier effect may still answer and change what you check,
-`await store.wait` for its result first.
-Precedent: `LearnPanelMachineTests.changingTheLanguageAsksTheModelAgainInTheNewLanguage`.
+### Time
 
-### Time Is The Consumer's Concern
-
-`TestStore` is clock-agnostic. The machine takes a scheduler or clock as a dependency.
-In the test, supply a controllable one and advance it **before** you await:
+The machine takes a clock as a dependency. In the test, supply a test clock. Call
+`runCurrent()` first, so the effect starts and sleeps on the clock. Then advance the
+clock and call `runCurrent()` again:
 
 ```swift
-let scheduler = DispatchQueue.test
-let store = TestStore(initial: .init(), machine: Search(fetch: ..., scheduler: scheduler.eraseToAnyScheduler()))
+let clock = TestClock()
+let store = TestStore(initial: .init(), machine: Search(fetch: ..., clock: clock))
 
 store.send(.queryChanged("swift"))
-scheduler.advance(by: .milliseconds(300))          // advance BEFORE awaiting
-await store.wait { !$0.results.isEmpty }
+await store.runCurrent()                       // the effect sleeps on the clock
+#expect(store.state.results.isEmpty)
+
+await clock.advance(by: .milliseconds(300))    // the sleep ends: the effect is ready
+await store.runCurrent()
+#expect(store.state.results == ["swift"])
 ```
+
+### What TestStore Does Not Support
+
+`runCurrent()` does not wait for work that leaves the effect executor, and `TestStore`
+has no other way to wait:
+
+- a `@MainActor` effect, or an effect that calls a `@MainActor` closure;
+- an actor with its own executor;
+- an unstructured `Task {}` or `Task.detached` (it does not inherit the executor);
+- a callback on a real queue, a timer, or real I/O.
+
+Put that work behind a nonisolated, `async` contract of the machine, and pass a fake that
+answers on the calling thread.
 
 ## Failure Diagnostics
 
-`wait` reports the issue through swift-issue-reporting, so it shows in both XCTest and
-Swift Testing. A timeout message looks like this:
-
-```text
-wait(until:) timed out after 100ms — predicate never satisfied.
-  Last state: Movies.State(status: .loading, movies: [])
-  Observed trajectory:
-    Movies.State(status: .idle, movies: [])
-    Movies.State(status: .loading, movies: [])   ← stuck; the mock never resolved?
-```
-
-### Swift 6.4 `#expect` Compiler Bug
-
-**If the trajectory already contains a state that satisfies the predicate**, the
-`wait` may be running a different closure. Swift 6.4 (Xcode 27.1 beta) has a
-compiler bug ([swiftlang/swift#93626](https://github.com/swiftlang/swift/issues/93626)):
-inside a closure, a Swift Testing `#expect` on a member chain
-(`#expect(store.state.isVisible)`) expands to its own `{ $0.isVisible }` closure,
-and the next closure literal of the same type, such as a `wait` predicate, runs that
-body instead of its own. The test fails, or passes for the wrong reason. Nothing in
-`TestStore` causes this, so don't change it. Read the value into a local before
-asserting:
-
-```swift
-await withStore { store in
-  await store.wait { $0.entitlement.status == .free }
-  let wasVisible = store.state.isPlusEntryVisible   // not #expect(store.state.isPlusEntryVisible)
-  provider.publish(.plus)
-  await store.wait { $0.entitlement.status == .plus }
-  #expect(wasVisible)
-  #expect(!store.state.isPlusEntryVisible)
-}
-```
+`runCurrent()` never waits, so a wrong state fails the assertion at once. Check
+`store.effects.pendingJobCount`: when it is 0 and the state did not change, the effect
+never started, waits for a gate or a clock the test did not move, or left the executor.
+To see every state, record them: `store.store.observe { states.append($0) }`.

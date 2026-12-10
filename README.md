@@ -366,28 +366,27 @@ struct SignInView: View {
 
 `CombineFeedbackTest` provides a `TestStore` for testing state machines by
 **destination, not journey**: drive the real loop with dependencies mocked
-through the machine's initializer, then `wait` for the state the user would
-observe.
+through the machine's initializer. A test has one shape: `send`, then
+`await store.runCurrent()`, then read `store.state`.
 
 ```swift
 import CombineFeedbackTest
 
-func test_appearing_loads_movies() async {
+@Test @MainActor
+func appearingLoadsMovies() async {
     let store = TestStore(
         initial: Movies.State(),
         machine: Movies(fetch: { page in [Movie(id: page)] })
     )
 
     store.send(.fetchNext)
-    await store.wait { $0.status == .idle && !$0.movies.isEmpty }
+    #expect(store.state.status == .loading)
 
-    XCTAssertEqual(store.state.movies, [Movie(id: 1)])
+    await store.runCurrent()
+    #expect(store.state.status == .idle)
+    #expect(store.state.movies == [Movie(id: 1)])
 }
 ```
-
-`wait` completes the instant the predicate holds; on timeout it reports a
-failure at the call site (in both XCTest and Swift Testing) with the observed
-state trajectory.
 
 A `TestStore` runs its effects on a `TestEffectExecutor`. The executor queues
 every step of every effect, and runs the steps only when the test says so.
@@ -395,24 +394,24 @@ every step of every effect, and runs the steps only when the test says so.
 calling thread. After it returns, the loop is settled, so the test reads the
 state at once. No polling and no timeout.
 
+Time is a dependency of the machine. Inject a clock, and in the test advance a
+test clock (for example `TestClock`), then call `runCurrent()`:
+
 ```swift
-@MainActor
-func test_fetchNext_loads_the_first_page() {
-    let store = TestStore(
-        initial: Movies.State(),
-        machine: Movies(fetchMovies: { page in Results(page: page) })
-    )
-
-    store.send(.fetchNext)
-    store.effects.runCurrent()
-
-    XCTAssertEqual(store.state.status, .idle)
-}
+store.send(.queryChanged("swift"))
+await store.runCurrent()                      // the effect starts and sleeps on the clock
+await clock.advance(by: .milliseconds(300))   // the sleep ends: the effect is ready
+await store.runCurrent()                      // the effect runs to its end
+#expect(store.state.results == ["swift"])
 ```
 
-A plain `Store` takes the executor too: `Store(initial:machine:effects:)`.
-Use `wait` only for work that leaves the executor, such as an effect that
-awaits an actor with its own executor. See
+`TestStore` supports only work that stays on the effect executor. It does not
+support a `@MainActor` effect, an actor with its own executor, an unstructured
+`Task {}`, a callback on a real queue, or real I/O: `runCurrent()` does not wait
+for that work, and there is no other way to wait. Keep the contracts of the
+machine nonisolated and pass fakes that answer on the calling thread.
+
+A plain `Store` takes the executor too: `Store(initial:machine:effects:)`. See
 [`Sources/CombineFeedbackTest/README.md`](Sources/CombineFeedbackTest/README.md)
 for the full guide.
 
@@ -425,7 +424,7 @@ for the full guide.
 
 ## Migrating to v2
 
-Version 2 removes Combine. Three things change in your code.
+Version 2 removes Combine. Four things change in your code.
 
 **1. Make `State` and `Event` `Sendable`.** Also the values that effect closures capture. Closures that you pass to the library are `@Sendable`.
 
@@ -456,7 +455,18 @@ An effect closure no longer inherits the main actor from the place where you wri
 
 `store.publisher` delivered on the thread that reduces, and so does `observe`. `observe` calls the listener with the current state first.
 
-`@StoreBinding` keeps its call sites: `@StoreBinding<State, Event> var state` and `_state = StoreBinding(store)` compile as before. `SwitchStoreView` and `CaseLetStoreView` keep their API. `TestStore` keeps `send`, `runCurrent`, `wait`, and `state`. The CombineSchedulers dependency is gone.
+`@StoreBinding` keeps its call sites: `@StoreBinding<State, Event> var state` and `_state = StoreBinding(store)` compile as before. `SwitchStoreView` and `CaseLetStoreView` keep their API. The CombineSchedulers dependency is gone.
+
+**4. Replace `TestStore.wait` with `runCurrent()`.** `wait(timeout:until:)` is removed, and so is `TestStore(initial:machine:effects: nil)`.
+
+| v1 | v2 |
+| --- | --- |
+| `store.send(e)`, then `await store.wait { $0.isLoaded }` | `store.send(e)`, then `await store.runCurrent()`, then `#expect(store.state.isLoaded)` |
+| two `wait`s in a row for a spinner, then data | `#expect` the spinner right after `send`, then `runCurrent()`, then `#expect` the data |
+| advance a scheduler, then `wait` | `runCurrent()`, advance an injected test clock, `runCurrent()` |
+| `wait` for a `@MainActor` effect, a real queue, or real I/O | not supported. Keep the effect on the effect executor: nonisolated contracts and fakes that answer on the calling thread |
+
+The CombineFeedbackTest product no longer depends on swift-custom-dump and swift-issue-reporting.
 
 ### References
 
