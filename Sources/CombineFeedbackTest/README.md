@@ -71,9 +71,9 @@ store.state                                             // the current state
   `Store`. Its effects run on the test's thread inside `runCurrent()`. So when
   `send` returns, the loop has reduced the event and started its feedbacks, and
   no event reduces between two lines of synchronous test code.
-- A Combine feedback that emits on another thread (`receive(on:)`, a timer)
-  breaks those rules. Inject its scheduler, and pass `ImmediateScheduler` or a
-  test scheduler in tests.
+- An effect that waits for another thread (a timer, a callback queue, an actor
+  with its own executor) breaks those rules. Inject that dependency, and pass a
+  nonisolated fake that answers at once in tests.
 - `timeout` defaults to **100ms** and is per-call overridable. A passing test
   never spends it; the timeout only fires when a machine never arrives (a real
   bug), reporting a failure at the call site.

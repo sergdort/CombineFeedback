@@ -27,7 +27,7 @@ Use this skill for:
 - Designing a new CombineFeedback feature state machine.
 - Splitting a large state machine into smaller machines.
 - Refactoring recurring lifecycle behavior into reusable child machines.
-- Choosing between `OnEvent`, `OnChange`, `SideEffect`, and `Feedback.custom`.
+- Choosing between `OnEvent`, `OnChange`, `SideEffect`, and the other effect forms.
 - Producing a machine decomposition sketch and transition/invariant contract.
 
 Do not use this skill for:
@@ -62,7 +62,6 @@ Primitives to expect:
 | Every event of one type runs its effect; none is cancelled | `OnEventMerged` |
 | Fire-and-forget work that emits no events, inline or async | `SideEffect`, `SideEffect(synchronous:)` |
 | Work that starts once, when the store starts | `OnStoreStart` |
-| Advanced stream or cancellation behavior | `Feedback.custom` |
 | Child machine routed through the parent | `Scope` |
 | Child machine for an optional child state | `IfLet` |
 
@@ -170,8 +169,6 @@ Use this decision rule:
   a task per event.
 - `OnStoreStart`: a stream that starts once when the store starts, such as an
   observation of an outside source. It does not restart when the state changes.
-- `Feedback.custom`: advanced stream coordination not expressible with
-  `OnChange`, `OnEvent`, or `SideEffect`.
 
 Prefer `OnChange` for effect lifecycles that are part of the state machine's
 meaning. Prefer `OnEvent` only when modeling the effect as durable state would be
@@ -214,7 +211,7 @@ What follows from it:
     newest waiting value runs after it.
   - Merge (`OnEventMerged`) for independent commands, such as deletes: every event runs
     its effect at once, and none is cancelled or dropped.
-  Any other policy goes in a `Feedback.custom`, not in a change to these lanes.
+  Any other policy needs a new named lane in the library, not a change to these lanes.
 - When a command reports back through a callback, model the wait as a state
   (`starting`, `stopping`) and leave it on the callback's event. Code after the command
   must not read the state and expect the callback to have run.
