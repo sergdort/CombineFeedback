@@ -21,10 +21,19 @@ public struct OnEventMerged<State, Event, Payload>: StateMachine {
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) -> Effect
   ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
+    self.init(eventCasePath, output: { payload, _ in effect(payload) })
+  }
+
+  /// Builds the effect with the loop's output, so an async effect can start on the store's
+  /// effect executor.
+  init<Effect: Publisher>(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    output makeEffect: @escaping (Payload, FeedbackOutput<Event>) -> Effect
+  ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
     self.feedback = Feedback.custom { input, output in
       input.events
         .compactMap { $0[case: eventCasePath] }
-        .flatMap { effect($0).enqueue(to: output) }
+        .flatMap { makeEffect($0, output).enqueue(to: output) }
     }
   }
 
@@ -41,9 +50,9 @@ public struct OnEventMerged<State, Event, Payload>: StateMachine {
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) async -> Event
   ) where Event: CasePathable {
-    self.init(eventCasePath) { payload in
-      TaskPublisher { await effect(payload) }
-    }
+    self.init(eventCasePath, output: { payload, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect(payload) }
+    })
   }
 
   /// Every matching event starts its own task, and none is cancelled. See ``OnEventMerged``.
@@ -52,9 +61,9 @@ public struct OnEventMerged<State, Event, Payload>: StateMachine {
     _ eventCasePath: CaseKeyPath<Event, Void>,
     _ effect: @escaping () async -> Event
   ) where Event: CasePathable, Payload == Void {
-    self.init(eventCasePath) { _ in
-      TaskPublisher { await effect() }
-    }
+    self.init(eventCasePath, output: { _, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect() }
+    })
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {

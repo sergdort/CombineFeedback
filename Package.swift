@@ -4,10 +4,10 @@ import PackageDescription
 let package = Package(
     name: "CombineFeedback",
     platforms: [
-        .macOS(.v10_15),
-        .iOS(.v13),
-        .tvOS(.v13),
-        .watchOS(.v6)
+        .macOS(.v15),
+        .iOS(.v18),
+        .tvOS(.v18),
+        .watchOS(.v11)
     ],
     products: [
         .library(name: "CombineFeedback", targets: ["CombineFeedback"]),

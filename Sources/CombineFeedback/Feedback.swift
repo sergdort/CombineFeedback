@@ -43,6 +43,17 @@ public struct FeedbackInput<State, Event> {
 
 public struct FeedbackOutput<Event> {
   let consumer: FeedbackEventConsumer<Event>
+  /// Where async effects start. `nil` means the global concurrent executor.
+  let effectExecutor: (any TaskExecutor)?
+
+  init(consumer: FeedbackEventConsumer<Event>, effectExecutor: (any TaskExecutor)?) {
+    self.consumer = consumer
+    self.effectExecutor = effectExecutor
+  }
+
+  func mapInput<LocalEvent>(_ transform: @escaping (LocalEvent) -> Event) -> FeedbackOutput<LocalEvent> {
+    FeedbackOutput<LocalEvent>(consumer: consumer.mapInput(transform), effectExecutor: effectExecutor)
+  }
 }
 
 public struct Feedback<State, Event>: StateMachine {
@@ -97,7 +108,7 @@ func scopedFeedback<ParentState, ParentEvent, ChildState, ChildEvent>(
         }
         .eraseToAnyPublisher()
     )
-    return feedback.run(childInput, FeedbackOutput<ChildEvent>(consumer: output.consumer.mapInput { eventKeyPath($0) }))
+    return feedback.run(childInput, output.mapInput { eventKeyPath($0) })
   }
 }
 
@@ -133,7 +144,7 @@ private func optionalScopedFeedback<ParentState, ParentEvent, ChildState, ChildE
   Feedback<ParentState, ParentEvent> { input, output in
     OptionalFeedbackSubscription(
       updates: input.updates,
-      output: FeedbackOutput<ChildEvent>(consumer: output.consumer.mapInput { eventKeyPath($0) }),
+      output: output.mapInput { eventKeyPath($0) },
       state: state,
       event: eventKeyPath,
       run: feedback.run
@@ -161,21 +172,37 @@ public struct OnChange<State, Event, Value>: StateMachine {
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) -> Effect
   ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
-    self.feedback = Feedback.custom { input, output in
-      input.changes(of: projection)
-        .flatMapLatest { effect($0).enqueue(to: output) }
-    }
+    self.init(of: projection, output: { value, _ in effect(value) })
   }
 
   public init<Effect: Publisher>(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) -> Effect
   ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
+    self.init(of: projection, output: { value, _ in effect(value) })
+  }
+
+  /// Builds the effect with the loop's output, so an async effect can start on the store's
+  /// effect executor.
+  init<Effect: Publisher>(
+    of projection: @escaping (State) -> Value,
+    output makeEffect: @escaping (Value, FeedbackOutput<Event>) -> Effect
+  ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
+    self.feedback = Feedback.custom { input, output in
+      input.changes(of: projection)
+        .flatMapLatest { makeEffect($0, output).enqueue(to: output) }
+    }
+  }
+
+  init<Effect: Publisher>(
+    of projection: @escaping (State) -> Value?,
+    output makeEffect: @escaping (Value, FeedbackOutput<Event>) -> Effect
+  ) where Value: Equatable, Effect.Output == Event, Effect.Failure == Never {
     self.feedback = Feedback.custom { input, output in
       input.changes(of: projection)
         .flatMapLatest { value -> AnyPublisher<Never, Never> in
           guard let value else { return Empty().eraseToAnyPublisher() }
-          return effect(value).enqueue(to: output).eraseToAnyPublisher()
+          return makeEffect(value, output).enqueue(to: output).eraseToAnyPublisher()
         }
     }
   }
@@ -199,51 +226,55 @@ public struct OnChange<State, Event, Value>: StateMachine {
   }
 
   /// Latest-wins: a new value cancels the running task, drops its result, and starts the new task
-  /// at once, with no wait. See ``OnChange``.
+  /// at once, with no wait. A value replaced before its job runs never calls `effect`.
+  /// See ``OnChange``.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) async -> Event
   ) where Value: Equatable {
-    self.init(of: projection) { value in
-      TaskPublisher { await effect(value) }
-    }
+    self.init(of: projection, output: { value, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect(value) }
+    })
   }
 
   /// Latest-wins: a new value cancels the running task, drops its result, and starts the new task
-  /// at once, with no wait. See ``OnChange``.
+  /// at once, with no wait. A value replaced before its job runs never calls `effect`.
+  /// See ``OnChange``.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) async -> Event
   ) where Value: Equatable {
-    self.init(of: projection) { value in
-      TaskPublisher { await effect(value) }
-    }
+    self.init(of: projection, output: { value, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect(value) }
+    })
   }
 
   /// Latest-wins: a new value cancels the running sequence, drops its elements, and starts the new
-  /// sequence at once, with no wait. See ``OnChange``.
+  /// sequence at once, with no wait. `effect` builds the sequence inside the effect's job, so a
+  /// value replaced before its job runs builds no sequence. See ``OnChange``.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     of projection: @escaping (State) -> Value,
     _ effect: @escaping (Value) -> S
   ) where Value: Equatable, S.Element == Event, S.Failure == Never {
-    self.init(of: projection) { value in
-      AsyncSequencePublisher(effect(value))
-    }
+    self.init(of: projection, output: { value, output in
+      AsyncSequencePublisher(executor: output.effectExecutor) { effect(value) }
+    })
   }
 
   /// Latest-wins: a new value cancels the running sequence, drops its elements, and starts the new
-  /// sequence at once, with no wait. See ``OnChange``.
+  /// sequence at once, with no wait. `effect` builds the sequence inside the effect's job, so a
+  /// value replaced before its job runs builds no sequence. See ``OnChange``.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     of projection: @escaping (State) -> Value?,
     _ effect: @escaping (Value) -> S
   ) where Value: Equatable, S.Element == Event, S.Failure == Never {
-    self.init(of: projection) { value in
-      AsyncSequencePublisher(effect(value))
-    }
+    self.init(of: projection, output: { value, output in
+      AsyncSequencePublisher(executor: output.effectExecutor) { effect(value) }
+    })
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {
@@ -271,10 +302,19 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) -> Effect
   ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
+    self.init(eventCasePath, output: { payload, _ in effect(payload) })
+  }
+
+  /// Builds the effect with the loop's output, so an async effect can start on the store's
+  /// effect executor.
+  init<Effect: Publisher>(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    output makeEffect: @escaping (Payload, FeedbackOutput<Event>) -> Effect
+  ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
     self.feedback = Feedback.custom { input, output in
       input.events
         .compactMap { $0[case: eventCasePath] }
-        .flatMapLatest { effect($0).enqueue(to: output) }
+        .flatMapLatest { makeEffect($0, output).enqueue(to: output) }
     }
   }
 
@@ -302,15 +342,16 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
   }
 
   /// Latest-wins: a new matching event cancels the running task, drops its result, and starts the
-  /// new task at once, with no wait. See ``OnEvent``.
+  /// new task at once, with no wait. An event replaced before its job runs never calls `effect`.
+  /// See ``OnEvent``.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) async -> Event
   ) where Event: CasePathable {
-    self.init(eventCasePath) { payload in
-      TaskPublisher { await effect(payload) }
-    }
+    self.init(eventCasePath, output: { payload, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect(payload) }
+    })
   }
 
   /// Latest-wins: a new matching event cancels the running task, drops its result, and starts the
@@ -320,21 +361,22 @@ public struct OnEvent<State, Event, Payload>: StateMachine {
     _ eventCasePath: CaseKeyPath<Event, Void>,
     _ effect: @escaping () async -> Event
   ) where Event: CasePathable, Payload == Void {
-    self.init(eventCasePath) { _ in
-      TaskPublisher { await effect() }
-    }
+    self.init(eventCasePath, output: { _, output in
+      TaskPublisher(executor: output.effectExecutor) { await effect() }
+    })
   }
 
   /// Latest-wins: a new matching event cancels the running sequence, drops its elements, and starts
-  /// the new sequence at once, with no wait. See ``OnEvent``.
+  /// the new sequence at once, with no wait. `effect` builds the sequence inside the effect's job,
+  /// so an event replaced before its job runs builds no sequence. See ``OnEvent``.
   @available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
   public init<S: AsyncSequence & Sendable>(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping (Payload) -> S
   ) where Event: CasePathable, S.Element == Event, S.Failure == Never {
-    self.init(eventCasePath) { payload in
-      AsyncSequencePublisher(effect(payload))
-    }
+    self.init(eventCasePath, output: { payload, output in
+      AsyncSequencePublisher(executor: output.effectExecutor) { effect(payload) }
+    })
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {
@@ -383,13 +425,13 @@ public struct SideEffect<State, Event>: StateMachine {
   public init(
     _ effect: @escaping (State, Event) async -> Void
   ) {
-    self.feedback = Feedback.custom { input, _ in
+    self.feedback = Feedback.custom { input, output in
       input.updates
         .compactMap { update -> (State, Event)? in
           update.event.map { (update.state, $0) }
         }
         .flatMap { state, event in
-          VoidTaskPublisher { await effect(state, event) }
+          VoidTaskPublisher(executor: output.effectExecutor) { await effect(state, event) }
         }
     }
   }
@@ -486,14 +528,16 @@ where ParentEvent: CasePathable {
 struct TaskPublisher<Output>: Publisher {
   typealias Failure = Never
 
+  let executor: (any TaskExecutor)?
   let work: () async -> Output
 
-  init(work: @escaping () async -> Output) {
+  init(executor: (any TaskExecutor)? = nil, work: @escaping () async -> Output) {
+    self.executor = executor
     self.work = work
   }
 
   func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
-    let subscription = TaskSubscription(work: work, subscriber: AnySubscriber(subscriber))
+    let subscription = TaskSubscription(executor: executor, work: work, subscriber: AnySubscriber(subscriber))
     subscriber.receive(subscription: subscription)
     subscription.start()
   }
@@ -502,10 +546,12 @@ struct TaskPublisher<Output>: Publisher {
     private let lock = NSLock()
     private var isCancelled = false
     private var handle: Task<Void, Never>?
+    private let executor: (any TaskExecutor)?
     private let work: () async -> Output
     private let subscriber: AnySubscriber<Output, Never>
 
-    init(work: @escaping () async -> Output, subscriber: AnySubscriber<Output, Never>) {
+    init(executor: (any TaskExecutor)?, work: @escaping () async -> Output, subscriber: AnySubscriber<Output, Never>) {
+      self.executor = executor
       self.work = work
       self.subscriber = subscriber
     }
@@ -521,7 +567,13 @@ struct TaskPublisher<Output>: Publisher {
         lock.unlock()
         return
       }
-      self.handle = Task { [self] in
+      self.handle = Task(executorPreference: executor) { [self] in
+        // A job cancelled before it runs never calls its closure: a newer value replaced it,
+        // or the store went away.
+        guard !Task.isCancelled else {
+          subscriber.receive(completion: .finished)
+          return
+        }
         let result = await work()
         // `cancel()` cancels this task, so `Task.isCancelled` covers a cancel
         // that arrives while `work()` is suspended. The lock above only closes
@@ -554,10 +606,11 @@ private struct VoidTaskPublisher: Publisher {
   typealias Output = Never
   typealias Failure = Never
 
+  let executor: (any TaskExecutor)?
   let work: () async -> Void
 
   func receive<S>(subscriber: S) where S: Subscriber, Never == S.Input, Never == S.Failure {
-    TaskPublisher(work: work)
+    TaskPublisher(executor: executor, work: work)
       .flatMap { _ in Empty<Never, Never>() }
       .receive(subscriber: subscriber)
   }
@@ -569,14 +622,19 @@ where Sequence.Failure == Never {
   typealias Output = Sequence.Element
   typealias Failure = Never
 
-  let sequence: Sequence
+  let executor: (any TaskExecutor)?
+  /// Builds the sequence inside the effect's job, like `Deferred`. A sequence such as
+  /// `AsyncStream` starts its work when it is built, so a job cancelled before it runs
+  /// must never build it.
+  let makeSequence: () -> Sequence
 
-  init(_ sequence: Sequence) {
-    self.sequence = sequence
+  init(executor: (any TaskExecutor)?, makeSequence: @escaping () -> Sequence) {
+    self.executor = executor
+    self.makeSequence = makeSequence
   }
 
   func receive<S>(subscriber: S) where S: Subscriber, Never == S.Failure, Sequence.Element == S.Input {
-    let subscription = Subscription(sequence: sequence, subscriber: AnySubscriber(subscriber))
+    let subscription = Subscription(executor: executor, makeSequence: makeSequence, subscriber: AnySubscriber(subscriber))
     subscriber.receive(subscription: subscription)
     subscription.start()
   }
@@ -585,11 +643,17 @@ where Sequence.Failure == Never {
     private let lock = NSLock()
     private var isCancelled = false
     private var handle: Task<Void, Never>?
-    private let sequence: Sequence
+    private let executor: (any TaskExecutor)?
+    private let makeSequence: () -> Sequence
     private let subscriber: AnySubscriber<Sequence.Element, Never>
 
-    init(sequence: Sequence, subscriber: AnySubscriber<Sequence.Element, Never>) {
-      self.sequence = sequence
+    init(
+      executor: (any TaskExecutor)?,
+      makeSequence: @escaping () -> Sequence,
+      subscriber: AnySubscriber<Sequence.Element, Never>
+    ) {
+      self.executor = executor
+      self.makeSequence = makeSequence
       self.subscriber = subscriber
     }
 
@@ -605,7 +669,13 @@ where Sequence.Failure == Never {
       // The iterator is created and consumed entirely inside this task. It
       // never crosses a task boundary, so the sequence need not expose a
       // Sendable iterator to callers.
-      self.handle = Task { [self] in
+      self.handle = Task(executorPreference: executor) { [self] in
+        // A job cancelled before it runs builds no sequence: a newer value replaced it.
+        guard !Task.isCancelled else {
+          subscriber.receive(completion: .finished)
+          return
+        }
+        let sequence = makeSequence()
         // After `cancel()`, values are dropped, but the loop keeps calling
         // `next()`. A cancelled `next()` is how the sequence learns that its
         // observer is gone (for example, `AsyncStream` runs `onTermination`),

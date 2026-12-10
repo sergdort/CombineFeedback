@@ -23,30 +23,25 @@ open class Store<State, Event> {
     self.box = RootStoreBox(
       initial: initial,
       machine: machine,
-      drainsOnMainThread: false
+      effectExecutor: nil
     )
   }
 
-  /// Creates a store whose reducer and feedbacks run only on the main thread.
+  /// Creates a store that starts every async effect on `effects`.
   ///
-  /// An event sent from another thread (an `AsyncSequence` observation, for
-  /// example) waits until the next `send` on the main thread starts, or until
-  /// the main queue drains it. So a `send` on the main thread reduces the event
-  /// and starts its feedbacks before it returns, and no event from another
-  /// thread reduces while it runs.
-  ///
-  /// This is for `CombineFeedbackTest` only. The public initializer creates a
-  /// store that drains on the thread that sends the event.
-  @_spi(Testing)
+  /// The plain initializer starts them on the global concurrent executor. Pass an executor to
+  /// control when effects run, for example `CombineFeedbackTest`'s `TestEffectExecutor`.
+  /// Effects keep the executor as their task executor preference (SE-0417), so code that an
+  /// effect awaits also runs on it, unless that code is isolated to an actor with its own executor.
   public init<M: StateMachine>(
     initial: State,
     machine: M,
-    drainsOnMainThread: Bool
+    effects: any TaskExecutor
   ) where M.State == State, M.Event == Event {
     self.box = RootStoreBox(
       initial: initial,
       machine: machine,
-      drainsOnMainThread: drainsOnMainThread
+      effectExecutor: effects
     )
   }
 
@@ -95,9 +90,9 @@ open class Store<State, Event> {
 ///   `CurrentValueSubject` that already serialises reads and writes, and a scoped
 ///   box derives from its parent without holding mutable state of its own.
 /// - `send(event:)` goes through `Feedback.input`, whose `Floodgate` queues events
-///   behind an `NSLock`/`Atomic` pair. Reduction is exclusive per drain, so
-///   concurrent sends from any number of threads are ordered, never dropped and
-///   never reduced concurrently.
+///   behind two `NSLock`s: one for the queue, one for the drain. Reduction is
+///   exclusive per drain, so concurrent sends from any number of threads are
+///   ordered, never dropped and never reduced concurrently.
 ///
 /// Everything else is compiler-checked. Scope projections and event transforms
 /// are `@Sendable`, so the compiler diagnoses closures that capture
