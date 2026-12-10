@@ -1,5 +1,4 @@
 import CasePaths
-import Combine
 
 /// Runs an effect for every event of one case. The effects run at the same time.
 ///
@@ -8,44 +7,26 @@ import Combine
 ///
 /// - Every matching event starts its effect at once. No effect is cancelled or dropped.
 /// - Every effect's output is delivered, in the order the effects end.
-/// - When the system ends, the running effects are cancelled.
+/// - When the store ends, the running effects are cancelled.
 ///
 /// ``OnEvent`` is latest-wins: a new matching event cancels the running effect. Pick the type by
 /// the run policy the effect needs.
-public struct OnEventMerged<State, Event, Payload>: StateMachine {
+public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Payload: Sendable>: StateMachine {
   public typealias Body = Never
 
   private let feedback: Feedback<State, Event>
 
-  public init<Effect: Publisher>(
-    _ eventCasePath: CaseKeyPath<Event, Payload>,
-    _ effect: @escaping (Payload) -> Effect
-  ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
-    feedback = .publisherLane(.merged, items: Feedback.eventItems(on: eventCasePath), effect: effect)
-  }
-
-  public init<Effect: Publisher>(
-    _ eventCasePath: CaseKeyPath<Event, Void>,
-    _ effect: @escaping () -> Effect
-  ) where Event: CasePathable, Payload == Void, Effect.Output == Event, Effect.Failure == Never {
-    self.init(eventCasePath) { _ in effect() }
-  }
-
-  /// Every matching event starts its own task, and none is cancelled. See ``OnEventMerged``.
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
-    _ effect: @escaping (Payload) async -> Event
-  ) where Event: CasePathable {
-    feedback = .lane(.merged, on: eventCasePath, effect: EffectRun.async(effect))
+    _ effect: @escaping @Sendable (Payload) async -> Event
+  ) {
+    feedback = .lane(.merged, items: Feedback.events(on: eventCasePath), effect: EffectRun.async(effect))
   }
 
-  /// Every matching event starts its own task, and none is cancelled. See ``OnEventMerged``.
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Void>,
-    _ effect: @escaping () async -> Event
-  ) where Event: CasePathable, Payload == Void {
+    _ effect: @escaping @Sendable () async -> Event
+  ) where Payload == Void {
     self.init(eventCasePath) { _ in await effect() }
   }
 

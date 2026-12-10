@@ -1,9 +1,8 @@
 import CasePaths
-import Combine
 
 public protocol StateMachine<State, Event> {
-  associatedtype State
-  associatedtype Event
+  associatedtype State: Sendable
+  associatedtype Event: Sendable
   associatedtype Body: StateMachine
 
   var body: Body { get }
@@ -35,7 +34,7 @@ extension Never: StateMachine {
   }
 }
 
-public struct Machine<State, Event>: StateMachine {
+public struct Machine<State: Sendable, Event: Sendable>: StateMachine {
   public typealias Body = Never
 
   private let resolved: ResolvedMachine<State, Event>
@@ -56,7 +55,7 @@ public struct Machine<State, Event>: StateMachine {
 }
 
 @resultBuilder
-public enum StateMachineBuilder<State, Event> {
+public enum StateMachineBuilder<State: Sendable, Event: Sendable> {
   /// Gives every statement in a builder block an immediate contextual type of
   /// `some StateMachine<State, Event>`, which lets unrooted key paths such as
   /// `event: \.child` infer their root from the enclosing machine.
@@ -97,7 +96,7 @@ public enum StateMachineBuilder<State, Event> {
   }
 }
 
-public struct ResolvedMachine<State, Event> {
+public struct ResolvedMachine<State: Sendable, Event: Sendable>: Sendable {
   let reducer: Reducer<State, Event>
   let feedbacks: [Feedback<State, Event>]
 
@@ -117,79 +116,66 @@ public struct ResolvedMachine<State, Event> {
   }
 }
 
-public struct Scope<ParentState, ParentEvent, Child: StateMachine>: StateMachine {
+public struct Scope<ParentState: Sendable, ParentEvent: CasePathable & Sendable, Child: StateMachine>: StateMachine {
   public typealias State = ParentState
   public typealias Event = ParentEvent
   public typealias Body = Never
 
-  private let resolve: () -> ResolvedMachine<ParentState, ParentEvent>
+  private let resolved: ResolvedMachine<ParentState, ParentEvent>
 
   public init<ChildState, ChildEvent>(
-    state: WritableKeyPath<ParentState, ChildState>,
+    state: WritableKeyPath<ParentState, ChildState> & Sendable,
     event: CaseKeyPath<ParentEvent, ChildEvent>,
     @StateMachineBuilder<ChildState, ChildEvent> child: () -> Child
-  ) where ParentEvent: CasePathable, ChildState == Child.State, ChildEvent == Child.Event {
-    let child = child()
-    self.resolve = {
-      let resolved = child._resolve()
-      return ResolvedMachine(
-        reducer: scopedReducer(resolved.reducer, state: state, event: event),
-        feedbacks: resolved.feedbacks.map {
-          scopedFeedback($0, state: state, event: event)
-        }
-      )
-    }
+  ) where ChildState == Child.State, ChildEvent == Child.Event {
+    let child = child()._resolve()
+    let event = AnyCasePath(event)
+    resolved = ResolvedMachine(
+      reducer: child.reducer.scoped(state: state, event: event),
+      feedbacks: child.feedbacks.map { $0.scoped(state: { $0[keyPath: state] }, event: event) }
+    )
   }
 
   public init<ChildState, ChildEvent>(
     state: CaseKeyPath<ParentState, ChildState>,
     event: CaseKeyPath<ParentEvent, ChildEvent>,
     @StateMachineBuilder<ChildState, ChildEvent> child: () -> Child
-  ) where ParentState: CasePathable, ParentEvent: CasePathable, ChildState == Child.State, ChildEvent == Child.Event {
-    let child = child()
-    self.resolve = {
-      let resolved = child._resolve()
-      return ResolvedMachine(
-        reducer: scopedReducer(resolved.reducer, state: state, event: event),
-        feedbacks: resolved.feedbacks.map {
-          scopedFeedback($0, state: state, event: event)
-        }
-      )
-    }
+  ) where ParentState: CasePathable, ChildState == Child.State, ChildEvent == Child.Event {
+    let child = child()._resolve()
+    let state = AnyCasePath(state)
+    let event = AnyCasePath(event)
+    resolved = ResolvedMachine(
+      reducer: child.reducer.scoped(state: state, event: event),
+      feedbacks: child.feedbacks.map { $0.scoped(optionalState: state.extract, event: event) }
+    )
   }
 
   public func _resolve() -> ResolvedMachine<ParentState, ParentEvent> {
-    resolve()
+    resolved
   }
 }
 
-public struct IfLet<ParentState, ParentEvent, Child: StateMachine>: StateMachine
-where ParentEvent: CasePathable {
+public struct IfLet<ParentState: Sendable, ParentEvent: CasePathable & Sendable, Child: StateMachine>: StateMachine {
   public typealias State = ParentState
   public typealias Event = ParentEvent
   public typealias Body = Never
 
-  private let stateKeyPath: WritableKeyPath<ParentState, Child.State?>
-  private let eventKeyPath: CaseKeyPath<ParentEvent, Child.Event>
-  private let child: Child
+  private let resolved: ResolvedMachine<ParentState, ParentEvent>
 
   public init<ChildState, ChildEvent>(
-    state: WritableKeyPath<ParentState, ChildState?>,
+    state: WritableKeyPath<ParentState, ChildState?> & Sendable,
     event: CaseKeyPath<ParentEvent, ChildEvent>,
     @StateMachineBuilder<ChildState, ChildEvent> child: () -> Child
   ) where ChildState == Child.State, ChildEvent == Child.Event {
-    self.stateKeyPath = state
-    self.eventKeyPath = event
-    self.child = child()
+    let child = child()._resolve()
+    let event = AnyCasePath(event)
+    resolved = ResolvedMachine(
+      reducer: child.reducer.scoped(optionalState: state, event: event),
+      feedbacks: child.feedbacks.map { $0.scoped(optionalState: { $0[keyPath: state] }, event: event) }
+    )
   }
 
   public func _resolve() -> ResolvedMachine<ParentState, ParentEvent> {
-    let resolved = child._resolve()
-    return ResolvedMachine(
-      reducer: scopedReducer(resolved.reducer, state: stateKeyPath, event: eventKeyPath),
-      feedbacks: resolved.feedbacks.map {
-        scopedFeedback($0, state: stateKeyPath, event: eventKeyPath)
-      }
-    )
+    resolved
   }
 }

@@ -19,10 +19,6 @@ let package = Package(
             from: Version(1, 0, 0)
         ),
         .package(
-          url: "https://github.com/pointfreeco/combine-schedulers.git",
-          from: Version(1, 0, 0)
-        ),
-        .package(
           url: "https://github.com/pointfreeco/swift-custom-dump.git",
           from: Version(1, 0, 0)
         ),
@@ -38,8 +34,7 @@ let package = Package(
         .target(
             name: "CombineFeedback",
             dependencies: [
-                .product(name: "CasePaths", package: "swift-case-paths"),
-                .product(name: "CombineSchedulers", package: "combine-schedulers")
+                .product(name: "CasePaths", package: "swift-case-paths")
             ],
             exclude: ["Info.plist"]
         ),

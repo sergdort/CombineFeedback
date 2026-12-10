@@ -1,21 +1,34 @@
-import Combine
-import Foundation
+/// Runs a state machine: it holds the state, reduces events, and runs the effects.
+///
+/// A store is safe to use from any thread. `State` and `Event` are `Sendable`, and every closure
+/// that the loop keeps is `@Sendable`, because the loop reduces on the thread that sends and runs
+/// effects on the effect executor.
+///
+/// The conformance is `@unchecked` only because `Store` is an open class: the compiler cannot
+/// check the state a subclass adds. The store itself holds one immutable, `Sendable` box.
+/// A subclass must restate `@unchecked Sendable` and keep its own state safe.
+open class Store<State: Sendable, Event: Sendable>: @unchecked Sendable {
+  private let box: any StoreBox<State, Event>
 
-open class Store<State, Event> {
-  private let box: StoreBoxBase<State, Event>
-
+  /// The state after the last reduction.
   public var state: State {
-    box._current
+    box.current
   }
 
-  public var publisher: AnyPublisher<State, Never> {
-    box.publisher
+  /// The current state, then each new state. A slow reader gets the newest state and skips the
+  /// states in between.
+  ///
+  /// Each iteration observes the store on its own. The sequence does not keep the store alive:
+  /// an iteration ends when the last store over the loop goes away.
+  public var states: some AsyncSequence<State, Never> & Sendable {
+    box.states
   }
 
-  init(box: StoreBoxBase<State, Event>) {
+  init(box: any StoreBox<State, Event>) {
     self.box = box
   }
 
+  /// Creates a store that starts every async effect on the global concurrent executor.
   public init<M: StateMachine>(
     initial: State,
     machine: M
@@ -29,10 +42,10 @@ open class Store<State, Event> {
 
   /// Creates a store that starts every async effect on `effects`.
   ///
-  /// The plain initializer starts them on the global concurrent executor. Pass an executor to
-  /// control when effects run, for example `CombineFeedbackTest`'s `TestEffectExecutor`.
-  /// Effects keep the executor as their task executor preference (SE-0417), so code that an
-  /// effect awaits also runs on it, unless that code is isolated to an actor with its own executor.
+  /// Pass an executor to control when effects run, for example `CombineFeedbackTest`'s
+  /// `TestEffectExecutor`. Effects keep the executor as their task executor preference (SE-0417),
+  /// so code that an effect awaits also runs on it, unless that code is isolated to an actor with
+  /// its own executor.
   public init<M: StateMachine>(
     initial: State,
     machine: M,
@@ -45,96 +58,71 @@ open class Store<State, Event> {
     )
   }
 
+  /// Reduces `event` before it returns, on the calling thread.
+  ///
+  /// Two cases queue the event instead: a send from inside the loop (a reducer, a synchronous
+  /// effect, or a listener), and a send while another thread reduces. The loop reduces a queued
+  /// event in order, after the event it works on.
   open func send(event: Event) {
-    box.send(event: event)
+    box.send(event)
   }
 
-  public func scope<S>(
+  /// Calls `listener` with the current state, then with the state after each reduction.
+  ///
+  /// The calls are synchronous and in order, on the thread that reduces, before the effects see
+  /// the state. No state is skipped. A send from `listener` is queued and reduced after the
+  /// current event. Keep `listener` short: it runs inside the loop.
+  ///
+  /// The first call happens before `observe` returns, except when another thread reduces at that
+  /// moment: then that thread makes the first call, in order with the states that follow.
+  ///
+  /// - Returns: The observation. `listener` is called until the observation is cancelled or
+  ///   deallocated, so keep it.
+  public func observe(_ listener: @escaping @Sendable (State) -> Void) -> StoreObservation {
+    box.observe(onState: listener, onEnd: {})
+  }
+
+  public func scope<S: Sendable>(
     getValue: @Sendable @escaping (State) -> S
   ) -> Store<S, Event> {
     Store<S, Event>(
-      box: box.scoped(getValue: getValue, event: { $0 })
+      box: box.scoped(state: getValue, event: { $0 })
     )
   }
 
-  public func scope<S, E>(
+  public func scope<S: Sendable, E: Sendable>(
     getValue: @Sendable @escaping (State) -> S,
     event: @Sendable @escaping (E) -> Event
   ) -> Store<S, E> {
     Store<S, E>(
-      box: box.scoped(getValue: getValue, event: event)
+      box: box.scoped(state: getValue, event: event)
     )
   }
 
-  public func scoped<S, E>(
-    to scope: WritableKeyPath<State, S>,
+  public func scoped<S: Sendable, E: Sendable>(
+    to scope: KeyPath<State, S> & Sendable,
     event: @Sendable @escaping (E) -> Event
   ) -> Store<S, E> {
-    return Store<S, E>(box: box.scoped(to: scope, event: event))
+    Store<S, E>(box: box.scoped(state: { $0[keyPath: scope] }, event: event))
   }
 }
 
-/// A `Store` may cross isolation boundaries when its `State` and `Event` are
-/// `Sendable`; a `Store` over other state or events keeps working exactly as
-/// before and is simply not `Sendable`.
-///
-/// The conformance is conditional because both directions cross threads: `state`
-/// and `publisher` hand `State` back to whoever observes, and `send(event:)`
-/// carries `Event` into the loop.
-///
-/// It is `@unchecked` because `Store` is an open class, so the compiler cannot
-/// verify subclass state, and because two of the guarantees live in the
-/// implementation rather than in the type:
-///
-/// - `Store` stores an immutable `StoreBoxBase`. A root box owns a
-///   `CurrentValueSubject` that already serialises reads and writes, and a scoped
-///   box derives from its parent without holding mutable state of its own.
-/// - `send(event:)` goes through `Feedback.input`, whose `Floodgate` queues events
-///   behind two `NSLock`s: one for the queue, one for the drain. Reduction is
-///   exclusive per drain, so concurrent sends from any number of threads are
-///   ordered, never dropped and never reduced concurrently.
-///
-/// Everything else is compiler-checked. Scope projections and event transforms
-/// are `@Sendable`, so the compiler diagnoses closures that capture
-/// non-`Sendable` state at the `scope` call — an error wherever the capture is
-/// known non-`Sendable`, but only a warning in generic contexts (such as
-/// `IfLetStoreView`) where the captured type may still prove `Sendable` after
-/// instantiation. Key-path scopes wrap the key path (immutable metadata) in a
-/// narrow `@unchecked Sendable` box so the projection stays capture-free.
-///
-/// Subclasses must restate `@unchecked Sendable` to acknowledge the same
-/// contract; the compiler warns on any subclass that does not, since only the
-/// subclass author knows whether the added state upholds it. Restating it on a
-/// generic subclass drops the `State`/`Event` conditionality, so constrain
-/// generic subclasses (for example `where State: Sendable, Event: Sendable`)
-/// instead of conforming them unconditionally.
-///
-/// One boundary stays contractual: a scoped store reads its parent outside the
-/// event-drain lock, so do not transfer a scoped store across isolation unless
-/// every ancestor state is `Sendable`. Transferring a `Sendable`-projected
-/// store whose parent holds non-`Sendable` mutable state is a contract
-/// violation, exactly like any other `@unchecked` escape hatch.
-/// Reducer, feedback and effect closures still run on whichever thread drives
-/// the loop, so the isolation of anything they capture remains the caller's
-/// responsibility.
-extension Store: @unchecked Sendable where State: Sendable, Event: Sendable {}
+/// A running ``Store/observe(_:)``. The listener is called until the observation is cancelled or
+/// deallocated.
+public final class StoreObservation: Sendable {
+  private let onCancel: @Sendable () -> Void
 
-extension Array {
-  func appending(_ element: Element) -> [Element] {
-    var copy = self
-
-    copy.append(element)
-
-    return copy
+  init(onCancel: @escaping @Sendable () -> Void) {
+    self.onCancel = onCancel
   }
-}
 
-public extension Publisher where Self.Failure == Never {
-  func assign<Root: AnyObject>(
-    to keyPath: WritableKeyPath<Root, Self.Output>, weakly object: Root
-  ) -> AnyCancellable {
-    return self.sink { [weak object] output in
-      object?[keyPath: keyPath] = output
-    }
+  deinit {
+    onCancel()
+  }
+
+  /// Stops the calls to the listener. A call that runs on another thread at this moment can
+  /// still end after `cancel` returns. Calling `cancel` again does nothing.
+  public func cancel() {
+    onCancel()
   }
 }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-public struct IfLetStoreView<State, Event, Content: View>: View {
+public struct IfLetStoreView<State: Sendable, Event: Sendable, Content: View>: View {
   private let store: Store<State?, Event>
   @StoreBinding<State?, Event> private var state: State?
   private let content: (State?) -> Content

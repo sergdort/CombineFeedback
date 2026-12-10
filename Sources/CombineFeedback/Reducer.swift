@@ -1,9 +1,9 @@
 import CasePaths
 
-public struct Reducer<State, Event> {
-  public let reduce: (inout State, Event) -> Void
+public struct Reducer<State: Sendable, Event: Sendable>: Sendable {
+  public let reduce: @Sendable (inout State, Event) -> Void
 
-  public init(reduce: @escaping (inout State, Event) -> Void) {
+  public init(reduce: @escaping @Sendable (inout State, Event) -> Void) {
     self.reduce = reduce
   }
 
@@ -24,7 +24,7 @@ public struct Reducer<State, Event> {
   }
 
   public func logging(
-    printer: @escaping (String) -> Void = { print($0) }
+    printer: @escaping @Sendable (String) -> Void = { print($0) }
   ) -> Reducer {
     return .init { state, event in
       self(&state, event)
@@ -38,40 +38,42 @@ public struct Reducer<State, Event> {
   }
 }
 
-func scopedReducer<ParentState, ParentEvent, ChildState, ChildEvent>(
-  _ reducer: Reducer<ChildState, ChildEvent>,
-  state stateKeyPath: WritableKeyPath<ParentState, ChildState>,
-  event eventKeyPath: CaseKeyPath<ParentEvent, ChildEvent>
-) -> Reducer<ParentState, ParentEvent> where ParentEvent: CasePathable {
-  Reducer<ParentState, ParentEvent> { parentState, parentEvent in
-    guard let childEvent = parentEvent[case: eventKeyPath] else { return }
-    reducer(&parentState[keyPath: stateKeyPath], childEvent)
+extension Reducer {
+  /// Runs the reducer on a part of a parent state, for the events of one parent case.
+  func scoped<ParentState: Sendable, ParentEvent: Sendable>(
+    state: WritableKeyPath<ParentState, State> & Sendable,
+    event: AnyCasePath<ParentEvent, Event>
+  ) -> Reducer<ParentState, ParentEvent> {
+    Reducer<ParentState, ParentEvent> { parentState, parentEvent in
+      guard let childEvent = event.extract(from: parentEvent) else { return }
+      self(&parentState[keyPath: state], childEvent)
+    }
   }
-}
 
-func scopedReducer<ParentState, ParentEvent, ChildState, ChildEvent>(
-  _ reducer: Reducer<ChildState, ChildEvent>,
-  state stateKeyPath: CaseKeyPath<ParentState, ChildState>,
-  event eventKeyPath: CaseKeyPath<ParentEvent, ChildEvent>
-) -> Reducer<ParentState, ParentEvent> where ParentState: CasePathable, ParentEvent: CasePathable {
-  Reducer<ParentState, ParentEvent> { parentState, parentEvent in
-    guard let childEvent = parentEvent[case: eventKeyPath] else { return }
-    guard var childState = parentState[case: stateKeyPath] else { return }
-    reducer(&childState, childEvent)
-    parentState = stateKeyPath(childState)
+  /// Runs the reducer while the parent state is in one case.
+  func scoped<ParentState: Sendable, ParentEvent: Sendable>(
+    state: AnyCasePath<ParentState, State>,
+    event: AnyCasePath<ParentEvent, Event>
+  ) -> Reducer<ParentState, ParentEvent> {
+    Reducer<ParentState, ParentEvent> { parentState, parentEvent in
+      guard let childEvent = event.extract(from: parentEvent) else { return }
+      guard var childState = state.extract(from: parentState) else { return }
+      self(&childState, childEvent)
+      parentState = state.embed(childState)
+    }
   }
-}
 
-func scopedReducer<ParentState, ParentEvent, ChildState, ChildEvent>(
-  _ reducer: Reducer<ChildState, ChildEvent>,
-  state stateKeyPath: WritableKeyPath<ParentState, ChildState?>,
-  event eventKeyPath: CaseKeyPath<ParentEvent, ChildEvent>
-) -> Reducer<ParentState, ParentEvent> where ParentEvent: CasePathable {
-  Reducer<ParentState, ParentEvent> { parentState, parentEvent in
-    guard let childEvent = parentEvent[case: eventKeyPath] else { return }
-    guard var childState = parentState[keyPath: stateKeyPath] else { return }
-    reducer(&childState, childEvent)
-    parentState[keyPath: stateKeyPath] = childState
+  /// Runs the reducer while an optional part of the parent state exists.
+  func scoped<ParentState: Sendable, ParentEvent: Sendable>(
+    optionalState state: WritableKeyPath<ParentState, State?> & Sendable,
+    event: AnyCasePath<ParentEvent, Event>
+  ) -> Reducer<ParentState, ParentEvent> {
+    Reducer<ParentState, ParentEvent> { parentState, parentEvent in
+      guard let childEvent = event.extract(from: parentEvent) else { return }
+      guard var childState = parentState[keyPath: state] else { return }
+      self(&childState, childEvent)
+      parentState[keyPath: state] = childState
+    }
   }
 }
 

@@ -1,53 +1,37 @@
 import CasePaths
-import Combine
-import Foundation
 import Synchronization
 
-/// Wraps a value that the library hands to another task, when the caller promises it is safe.
-/// Effect closures and states are not `Sendable`; the loop already runs them on any thread.
-struct Unchecked<Value>: @unchecked Sendable {
-  let value: Value
-  init(_ value: Value) { self.value = value }
+typealias Job = @Sendable () async -> Void
+
+/// Runs every job of `jobs` as a child task, and cancels them all when `jobs` ends.
+///
+/// Every task below is a child, so it keeps the executor preference of the root (SE-0417).
+private func runChildren(of jobs: AsyncStream<Job>) async {
+  await withDiscardingTaskGroup { group in
+    for await job in jobs { group.addTask(operation: job) }
+    group.cancelAll()
+  }
 }
 
-/// The root of a store's async effects: one task that owns a discarding task group, with one
-/// child per lane. Nothing awaits the task. `cancel()` ends it, and every run with it.
-///
-/// Every task below the root is a child, so it keeps the executor preference (SE-0417).
+/// The root of a store's effects: the one task the library starts. It has one child per lane,
+/// and each lane has one child per run. Nothing awaits the task. `cancel()` ends it and every run.
 final class EffectRoot: Sendable {
-  typealias Lane = @Sendable () async -> Void
-
-  private let lanes: AsyncStream<Lane>.Continuation
+  private let lanes: AsyncStream<Job>.Continuation
   private let task: Task<Void, Never>
 
   init(executor: (any TaskExecutor)?) {
-    let (stream, continuation) = AsyncStream.makeStream(of: Lane.self)
+    let (stream, continuation) = AsyncStream.makeStream(of: Job.self)
     lanes = continuation
-    task = Task(executorPreference: executor) {
-      await withDiscardingTaskGroup { group in
-        for await lane in stream { group.addTask(operation: lane) }
-      }
-    }
+    task = Task(executorPreference: executor) { await runChildren(of: stream) }
   }
 
-  func start(_ lane: @escaping Lane) {
+  func start(_ lane: @escaping Job) {
     lanes.yield(lane)
   }
 
   func cancel() {
     lanes.finish()
     task.cancel()
-  }
-}
-
-/// A event sink for one run. It drops what a cancelled run still sends.
-struct Emit<Event> {
-  fileprivate let consumer: FeedbackEventConsumer<Event>
-  fileprivate let token: Token
-
-  func callAsFunction(_ event: Event) {
-    guard !Task.isCancelled else { return }
-    consumer.process(event, for: token)
   }
 }
 
@@ -60,105 +44,110 @@ enum LanePolicy {
   case conflated
 }
 
-extension FeedbackOutput {
-  /// Runs `effect` for the items of a lane under `policy`, on the store's effect root.
-  ///
-  /// A run replaced before it starts never calls `effect`. The lane never waits for a cancelled
-  /// run to end, so an effect that ignores cancellation does not delay a newer run.
-  func startLane<Item>(
-    _ policy: LanePolicy,
-    items: AsyncStream<Unchecked<Item?>>,
-    effect: @escaping (Item, Emit<Event>) async -> Void
-  ) {
-    let consumer = Unchecked(consumer)
-    let effect = Unchecked(effect)
+/// Runs an effect for the items of one feedback under a policy.
+///
+/// `receive` runs in the drain. It decides there which run to start and which to drop, so a
+/// replaced run loses its events at once and never calls its effect. The lane never waits for a
+/// cancelled run to end, so an effect that ignores cancellation does not delay a newer run.
+private final class Lane<Item: Sendable, Event: Sendable>: Sendable {
+  typealias Effect = @Sendable (Item, _ emit: @Sendable (Event) -> Void) async -> Void
 
-    @Sendable func execute(_ item: Item) async {
-      let token = Token()
-      await withTaskCancellationHandler {
-        guard !Task.isCancelled else { return }
-        await effect.value(item, Emit(consumer: consumer.value, token: token))
-      } onCancel: {
-        consumer.value.dequeueAllEvents(for: token)
+  private let policy: LanePolicy
+  private let output: FeedbackOutput<Event>
+  private let effect: Effect
+  /// The parent of every run's token: closing it drops the events of every run.
+  private let token = Token()
+  private let jobs: AsyncStream<Job>.Continuation
+  private let latest = Mutex<ReplaceableRun?>(nil)
+  private let waiting = ConflationSlot<Item>()
+
+  init(_ policy: LanePolicy, output: FeedbackOutput<Event>, effect: @escaping Effect) {
+    self.policy = policy
+    self.output = output
+    self.effect = effect
+    // The stream buffers every job, so none is lost before the lane task starts.
+    let (stream, continuation) = AsyncStream.makeStream(of: Job.self)
+    jobs = continuation
+    output.root.start { await runChildren(of: stream) }
+  }
+
+  func receive(_ item: Item?) {
+    switch policy {
+    case .latest:
+      let run = item.map { _ in ReplaceableRun(token: Token(parent: token)) }
+      latest.withLock { current in
+        defer { current = run }
+        return current
+      }?.cancel()
+      guard let item, let run else { return }
+      jobs.yield { await run { await self.execute(item, for: run.token) } }
+    case .merged:
+      guard let item else { return }
+      jobs.yield { await self.execute(item, for: Token(parent: self.token)) }
+    case .conflated:
+      guard waiting.offer(item) else { return }
+      jobs.yield {
+        while let item = self.waiting.take(), !Task.isCancelled {
+          await self.execute(item, for: Token(parent: self.token))
+        }
       }
     }
-    let execute = Unchecked(execute)
+  }
 
-    root.start {
-      await withDiscardingTaskGroup { group in
-        switch policy {
-        case .latest:
-          var current: RunSignal?
-          for await next in items {
-            current?.cancel()
-            current = nil
-            guard let item = next.value.map(Unchecked.init) else { continue }
-            let signal = RunSignal()
-            current = signal
-            group.addTask { await signal.run { await execute.value(item.value) } }
-          }
-        case .merged:
-          for await next in items {
-            guard let item = next.value.map(Unchecked.init) else { continue }
-            group.addTask { await execute.value(item.value) }
-          }
-        case .conflated:
-          let slot = ConflationSlot<Item>()
-          for await next in items {
-            guard slot.offer(next.value.map(Unchecked.init)) else { continue }
-            group.addTask {
-              while let item = slot.take(), !Task.isCancelled {
-                await execute.value(item.value)
-              }
-            }
-          }
-        }
-        group.cancelAll()
-      }
+  func cancel() {
+    token.close()
+    jobs.finish()
+  }
+
+  private func execute(_ item: Item, for token: Token) async {
+    await withTaskCancellationHandler {
+      guard !Task.isCancelled, !token.isClosed else { return }
+      await effect(item) { [output] in output.send($0, token) }
+    } onCancel: {
+      token.close()
     }
   }
 }
 
-/// Cancels one run, not the whole group: a task added to a cancelled group starts cancelled.
-private final class RunSignal: Sendable {
-  private let isCancelled = Mutex(false)
-  private let stream: AsyncStream<Void>
-  private let continuation: AsyncStream<Void>.Continuation
+/// One run of a latest-wins lane. `cancel()` ends this run only: cancelling the group of the lane
+/// would not work, because a task added to a cancelled group starts cancelled.
+private final class ReplaceableRun: Sendable {
+  let token: Token
+  private let cancelled: AsyncStream<Never>
+  private let continuation: AsyncStream<Never>.Continuation
 
-  init() {
-    (stream, continuation) = AsyncStream.makeStream(of: Void.self)
+  init(token: Token) {
+    self.token = token
+    (cancelled, continuation) = AsyncStream.makeStream(of: Never.self)
   }
 
   func cancel() {
-    isCancelled.withLock { $0 = true }
+    token.close()
     continuation.finish()
   }
 
-  /// Runs `work` as a child, and cancels it when `cancel()` runs. Returns when `work` ends.
-  func run(_ work: @escaping @Sendable () async -> Void) async {
+  /// Runs `work` as a child and cancels it when `cancel()` runs. It returns when `work` ends.
+  func callAsFunction(_ work: @escaping Job) async {
     await withTaskGroup(of: Void.self) { group in
-      group.addTask { [self] in
-        guard !isCancelled.withLock({ $0 }) else { return }
-        await work()
-      }
-      group.addTask { [stream] in for await _ in stream {} }
+      group.addTask(operation: work)
+      group.addTask { [cancelled] in for await _ in cancelled {} }
       await group.next()
       group.cancelAll()
     }
   }
 }
 
-/// The state of a conflated lane: whether a job runs, and the one value that waits.
-private final class ConflationSlot<Item>: @unchecked Sendable {
+/// The state of a conflated lane: whether a job runs, and the one item that waits.
+private final class ConflationSlot<Item: Sendable>: Sendable {
   private struct State {
     var isRunning = false
-    var item: Unchecked<Item>?
+    var item: Item?
   }
 
   private let state = Mutex(State())
 
   /// Stores `item` as the waiting item. Returns `true` when the caller must start a job.
-  func offer(_ item: Unchecked<Item>?) -> Bool {
+  func offer(_ item: Item?) -> Bool {
     state.withLock { slot in
       slot.item = item
       guard item != nil, !slot.isRunning else { return false }
@@ -168,136 +157,122 @@ private final class ConflationSlot<Item>: @unchecked Sendable {
   }
 
   /// Takes the waiting item. Ends the job when none waits.
-  func take() -> Unchecked<Item>? {
+  func take() -> Item? {
     state.withLock { slot in
-      let item = slot.item
-      slot.item = nil
-      if item == nil { slot.isRunning = false }
-      return item
+      defer { slot.item = nil }
+      if slot.item == nil { slot.isRunning = false }
+      return slot.item
     }
   }
 }
 
 // MARK: - Building feedbacks from lanes
 
-/// Adapters from the effect forms to the `(Item, Emit)` run that a lane executes.
+/// Adapters from the effect forms to the `(Item, emit)` run that a lane executes.
 enum EffectRun {
-  static func async<Item, Event>(_ effect: @escaping (Item) async -> Event) -> (Item, Emit<Event>) async -> Void {
+  static func async<Item, Event>(
+    _ effect: @escaping @Sendable (Item) async -> Event
+  ) -> @Sendable (Item, @Sendable (Event) -> Void) async -> Void {
     { item, emit in emit(await effect(item)) }
   }
 
   /// `effect` builds the sequence inside the run, so a run cancelled before it starts builds none.
   /// After a cancel the loop keeps calling `next()` and drops the values: a cancelled `next()` is
   /// how a sequence such as `AsyncStream` learns that its observer is gone.
-  static func sequence<Item, S: AsyncSequence>(
-    _ effect: @escaping (Item) -> S
-  ) -> (Item, Emit<S.Element>) async -> Void where S.Failure == Never {
-    { item, emit in for await event in effect(item) { emit(event) } }
+  static func sequence<Item, S: AsyncSequence & Sendable>(
+    _ effect: @escaping @Sendable (Item) -> S
+  ) -> @Sendable (Item, @Sendable (S.Element) -> Void) async -> Void where S.Failure == Never {
+    { item, emit in await forward(effect(item), to: emit) }
+  }
+
+  /// A function, not a loop in the closure above: a `@Sendable` closure cannot capture the type
+  /// of the iterator, which need not be `Sendable`.
+  private static func forward<S: AsyncSequence>(
+    _ sequence: S,
+    to emit: (S.Element) -> Void
+  ) async where S.Failure == Never {
+    for await event in sequence { emit(event) }
   }
 }
 
+/// Makes the function that takes the item of a lane from each update. It returns `nil` when the
+/// update has no item, and `.some(nil)` when an optional projection went to `nil`. Each start of
+/// a feedback makes its own function, so a feedback that starts again sees its first value as new.
+typealias LaneItems<State, Event, Item> = @Sendable () -> @Sendable (State, Event?) -> Item??
+
 extension Feedback {
-  /// A lane over the values of `items`. A `nil` item is an optional projection that went to `nil`.
-  static func lane<Item>(
-    _ policy: LanePolicy,
-    items: @escaping (FeedbackInput<State, Event>) -> AnyPublisher<Item?, Never>,
-    effect: @escaping (Item, Emit<Event>) async -> Void
-  ) -> Feedback {
-    Feedback { input, output in
-      // The stream buffers every update, so none is lost before the lane task starts.
-      let (stream, continuation) = AsyncStream.makeStream(of: Unchecked<Item?>.self)
-      output.startLane(policy, items: stream, effect: effect)
-      let subscription = items(input).sink { continuation.yield(Unchecked($0)) }
-      return AnyCancellable {
-        subscription.cancel()
-        continuation.finish()
-      }
+  static func changes<Value: Equatable & Sendable>(
+    of projection: @escaping @Sendable (State) -> Value
+  ) -> LaneItems<State, Event, Value> {
+    {
+      let next = distinct(projection)
+      return { state, _ in next(state).map(Optional.some) }
     }
   }
 
-  static func lane<Value: Equatable>(
-    _ policy: LanePolicy,
-    of projection: @escaping (State) -> Value,
-    effect: @escaping (Value, Emit<Event>) async -> Void
-  ) -> Feedback {
-    lane(policy, items: { $0.changes(of: projection).map(Optional.some).eraseToAnyPublisher() }, effect: effect)
+  static func changes<Value: Equatable & Sendable>(
+    ofOptional projection: @escaping @Sendable (State) -> Value?
+  ) -> LaneItems<State, Event, Value> {
+    {
+      let next = distinct(projection)
+      return { state, _ in next(state) }
+    }
   }
 
-  static func lane<Value: Equatable>(
-    _ policy: LanePolicy,
-    ofOptional projection: @escaping (State) -> Value?,
-    effect: @escaping (Value, Emit<Event>) async -> Void
-  ) -> Feedback {
-    lane(policy, items: { $0.changes(of: projection) }, effect: effect)
+  static func events<Payload: Sendable>(
+    on casePath: CaseKeyPath<Event, Payload>
+  ) -> LaneItems<State, Event, Payload> where Event: CasePathable {
+    let casePath = AnyCasePath(casePath)
+    return { { _, event in event.flatMap(casePath.extract).map(Optional.some) } }
   }
 
-  static func lane<Payload>(
+  /// Runs `effect` for the items of each update under `policy`, on the store's effect root.
+  static func lane<Item: Sendable>(
     _ policy: LanePolicy,
-    on casePath: CaseKeyPath<Event, Payload>,
-    effect: @escaping (Payload, Emit<Event>) async -> Void
-  ) -> Feedback where Event: CasePathable {
-    lane(
-      policy,
-      items: { $0.events.compactMap { $0[case: casePath] }.map(Optional.some).eraseToAnyPublisher() },
-      effect: effect
-    )
+    items: @escaping LaneItems<State, Event, Item>,
+    effect: @escaping @Sendable (Item, @Sendable (Event) -> Void) async -> Void
+  ) -> Feedback {
+    Feedback { output in
+      let lane = Lane(policy, output: output, effect: effect)
+      let next = items()
+      return RunningFeedback(
+        receive: { state, event in
+          if let item = next(state, event) { lane.receive(item) }
+        },
+        cancel: lane.cancel
+      )
+    }
   }
 
   /// Runs `effect` inline in the drain and sends its event at once. Nothing runs on the effect root.
-  static func inline<Item>(
-    items: @escaping (FeedbackInput<State, Event>) -> AnyPublisher<Item?, Never>,
-    effect: @escaping (Item) -> Event
+  static func inline<Item: Sendable>(
+    items: @escaping LaneItems<State, Event, Item>,
+    effect: @escaping @Sendable (Item) -> Event
   ) -> Feedback {
-    Feedback { input, output in
-      items(input).sink { item in
-        guard let item else { return }
-        output.consumer.process(effect(item), for: Token())
-      }
+    Feedback { output in
+      let token = Token()
+      let next = items()
+      return RunningFeedback(
+        receive: { state, event in
+          if case let item?? = next(state, event) { output.send(effect(item), token) }
+        },
+        cancel: token.close
+      )
     }
   }
 }
 
-extension Feedback {
-  static func changeItems<Value: Equatable>(
-    of projection: @escaping (State) -> Value
-  ) -> (FeedbackInput<State, Event>) -> AnyPublisher<Value?, Never> {
-    { $0.changes(of: projection).map(Optional.some).eraseToAnyPublisher() }
-  }
-
-  static func changeItems<Value: Equatable>(
-    ofOptional projection: @escaping (State) -> Value?
-  ) -> (FeedbackInput<State, Event>) -> AnyPublisher<Value?, Never> {
-    { $0.changes(of: projection) }
-  }
-
-  static func eventItems<Payload>(
-    on casePath: CaseKeyPath<Event, Payload>
-  ) -> (FeedbackInput<State, Event>) -> AnyPublisher<Payload?, Never> where Event: CasePathable {
-    { $0.events.compactMap { $0[case: casePath] }.map(Optional.some).eraseToAnyPublisher() }
-  }
-
-  /// A lane for a Combine effect. A publisher may send inside the drain, so it cannot wait for the
-  /// effect root: it stays on Combine and delivers at once.
-  static func publisherLane<Item, Effect: Publisher>(
-    _ policy: LanePolicy,
-    items: @escaping (FeedbackInput<State, Event>) -> AnyPublisher<Item?, Never>,
-    effect: @escaping (Item) -> Effect
-  ) -> Feedback where Effect.Output == Event, Effect.Failure == Never {
-    Feedback { input, output in
-      let items = items(input)
-      switch policy {
-      case .latest:
-        return items.flatMapLatest { item -> AnyPublisher<Never, Never> in
-          guard let item else { return Empty().eraseToAnyPublisher() }
-          return effect(item).enqueue(to: output).eraseToAnyPublisher()
-        }.start()
-      case .merged:
-        return items.compactMap { $0 }
-          .flatMap { effect($0).enqueue(to: output) }
-          .start()
-      case .conflated:
-        return ConflatedLane(values: items) { effect($0).enqueue(to: output).eraseToAnyPublisher() }
-      }
+/// Makes a function that returns the value of `projection` when it differs from the previous one.
+private func distinct<State, Value: Equatable & Sendable>(
+  _ projection: @escaping @Sendable (State) -> Value
+) -> @Sendable (State) -> Value? {
+  let previous = Protected<Value?>(nil)
+  return { state in
+    let value = projection(state)
+    return previous.withLock { previous in
+      if let previous, previous == value { return nil }
+      previous = value
+      return value
     }
   }
 }

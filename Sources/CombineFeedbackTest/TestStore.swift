@@ -1,8 +1,8 @@
-import Combine
 import CombineFeedback
 import CustomDump
 import Foundation
 import IssueReporting
+import Synchronization
 
 // MARK: - A TestStore-like facility for CombineFeedback state machines.
 //
@@ -30,10 +30,10 @@ import IssueReporting
 ///   event it sent has reduced.
 /// - No event reduces between two lines of synchronous test code.
 ///
-/// A Combine feedback that emits on another thread breaks these rules. Inject its scheduler,
-/// and pass `ImmediateScheduler` or a test scheduler in tests.
+/// An effect that leaves the test executor breaks these rules: a `@MainActor` step, an actor with
+/// its own executor, or a callback on a real queue. Read the state with `wait(until:)` then.
 @MainActor
-public final class TestStore<State, Event> {
+public final class TestStore<State: Sendable, Event: Sendable> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
   public let store: Store<State, Event>
 
@@ -48,12 +48,8 @@ public final class TestStore<State, Event> {
   /// executor replaced it before `wait` ran. Sequential `wait`s advance the
   /// cursor, which makes ordered waypoints deterministic regardless of
   /// scheduling.
-  private struct Recorder {
-    var states: [State] = []
-    var cursor: Int = 0
-  }
-  private let recorder = Locked<Recorder>(Recorder())
-  private var bag = Set<AnyCancellable>()
+  private let trajectory = Trajectory<State>()
+  private let observation: StoreObservation
 
   /// Creates a test store whose async effects run on `effects`, a new executor by default.
   ///
@@ -68,10 +64,7 @@ public final class TestStore<State, Event> {
       ?? Store(initial: initial, machine: machine)
     self.effects = effects ?? TestEffectExecutor()
     self.store = store
-    store.publisher.sink { [recorder] state in
-      recorder.withLock { $0.states.append(state) }
-    }
-    .store(in: &bag)
+    self.observation = store.observe { [trajectory] in trajectory.record($0) }
   }
 
   /// The current state of the machine.
@@ -118,14 +111,14 @@ public final class TestStore<State, Event> {
   ) async {
     let deadline = Date().addingTimeInterval(timeout)
     while true {
-      if consumeMatch(predicate) { return }
+      if trajectory.consumeMatch(predicate) { return }
       if Date() >= deadline {
-        let snapshot = recorder.value
+        let states = trajectory.states
         reportIssue(
           Self.timeoutMessage(
             timeout: timeout,
-            lastState: snapshot.states.last ?? store.state,
-            trajectory: snapshot.states
+            lastState: states.last ?? store.state,
+            trajectory: states
           ),
           fileID: fileID,
           filePath: filePath,
@@ -137,23 +130,6 @@ public final class TestStore<State, Event> {
       // Run ready effects too, so `wait` also works with the default test executor.
       effects.runCurrent()
       await Task.yield()
-    }
-  }
-
-  /// Scans the trajectory from the cursor forward. If a recorded state matches,
-  /// advances the cursor past it and returns `true`; otherwise leaves the cursor
-  /// in place so newly appended states are considered on the next attempt.
-  private func consumeMatch(_ predicate: (State) -> Bool) -> Bool {
-    recorder.withLock { recorder in
-      var index = recorder.cursor
-      while index < recorder.states.count {
-        if predicate(recorder.states[index]) {
-          recorder.cursor = index + 1
-          return true
-        }
-        index += 1
-      }
-      return false
     }
   }
 
@@ -179,16 +155,34 @@ public final class TestStore<State, Event> {
   }
 }
 
-/// Minimal mutex wrapper for the trajectory recorder. The store's publisher
-/// sink is a nonisolated closure, so the recorder does not rely on the main
-/// actor.
-private final class Locked<Value>: @unchecked Sendable {
-  private let lock = NSLock()
-  private var _value: Value
-  init(_ value: Value) { self._value = value }
-  func withLock<R>(_ body: (inout Value) -> R) -> R {
-    lock.lock(); defer { lock.unlock() }
-    return body(&_value)
+/// The states a loop has emitted, and how far `wait` has read them. The store's observer runs
+/// on the thread that reduces, so the trajectory has its own lock.
+private final class Trajectory<State: Sendable>: Sendable {
+  private struct Record {
+    var states: [State] = []
+    var cursor = 0
   }
-  var value: Value { withLock { $0 } }
+
+  private let record = Mutex(Record())
+
+  var states: [State] {
+    record.withLock { $0.states }
+  }
+
+  func record(_ state: State) {
+    record.withLock { $0.states.append(state) }
+  }
+
+  /// Scans the trajectory from the cursor forward. If a recorded state matches,
+  /// advances the cursor past it and returns `true`; otherwise leaves the cursor
+  /// in place so newly appended states are considered on the next attempt.
+  func consumeMatch(_ predicate: (State) -> Bool) -> Bool {
+    record.withLock { record in
+      guard let index = record.states[record.cursor...].firstIndex(where: predicate) else {
+        return false
+      }
+      record.cursor = index + 1
+      return true
+    }
+  }
 }

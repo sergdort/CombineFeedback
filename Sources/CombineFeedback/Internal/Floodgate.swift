@@ -1,178 +1,206 @@
-import Foundation
-import Combine
+import Synchronization
 
-final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input == State, S.Failure == Never {
-  struct QueueState {
-    var events: [(Event, Token)] = []
-    var isOuterLifetimeEnded = false
-    var hasEvents: Bool {
-      events.isEmpty == false && isOuterLifetimeEnded == false
+/// Marks the events of one effect run. The loop drops the events of a closed token, both the
+/// queued ones and the ones sent later. A token is also closed when its parent is.
+final class Token: Sendable {
+  private let parent: Token?
+  private let closed = Atomic(false)
+
+  init(parent: Token? = nil) {
+    self.parent = parent
+  }
+
+  var isClosed: Bool {
+    closed.load(ordering: .sequentiallyConsistent) || parent?.isClosed == true
+  }
+
+  func close() {
+    closed.store(true, ordering: .sequentiallyConsistent)
+  }
+}
+
+/// A listener for every state of a loop. The loop calls it inside the drain, in order.
+final class StateObserver<State: Sendable>: Sendable {
+  private let onState: @Sendable (State) -> Void
+  private let onEnd: @Sendable () -> Void
+  private let cancelled = Atomic(false)
+
+  init(onState: @escaping @Sendable (State) -> Void, onEnd: @escaping @Sendable () -> Void) {
+    self.onState = onState
+    self.onEnd = onEnd
+  }
+
+  func receive(_ state: State) {
+    if !cancelled.load(ordering: .sequentiallyConsistent) { onState(state) }
+  }
+
+  func finish() {
+    if !cancelled.load(ordering: .sequentiallyConsistent) { onEnd() }
+  }
+
+  /// Stops delivery. Returns `false` when the observer was cancelled before.
+  func cancel() -> Bool {
+    !cancelled.exchange(true, ordering: .sequentiallyConsistent)
+  }
+}
+
+/// The loop of a store. It takes commands from any thread and runs them one at a time.
+///
+/// A command goes to the queue, then the caller tries to take the drain lock. The thread that
+/// holds the lock runs every queued command in order: it reduces an event, then hands the new
+/// state to the observers and the feedbacks. A caller that cannot take the lock returns at once,
+/// so a send from inside the drain is queued and never recurses.
+final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
+  private enum Command {
+    case start([Feedback<State, Event>])
+    case event(Event, Token)
+    case attach(StateObserver<State>)
+    case detach(StateObserver<State>)
+    case end
+  }
+
+  private struct Queue {
+    var commands: [Command]
+    var isEnded = false
+
+    /// Returns `false` when the loop has ended. The command is then dropped.
+    mutating func add(_ command: Command) -> Bool {
+      guard !isEnded else { return false }
+      commands.append(command)
+      return true
+    }
+
+    /// An ended loop drops its queued events, but still runs the other commands.
+    mutating func next() -> Command? {
+      while !commands.isEmpty {
+        let command = commands.removeFirst()
+        if isEnded, case .event = command { continue }
+        return command
+      }
+      return nil
     }
   }
 
-  let stateDidChange = PassthroughSubject<(State, Event?), Never>()
+  /// What only the drain may touch.
+  private struct Loop {
+    var state: State
+    var feedbacks: [RunningFeedback<State, Event>] = []
+    var observers: [StateObserver<State>] = []
+  }
 
-  private let reducerLock = NSLock()
-  private var state: State
-  private var hasStarted = false
-  private var cancelable: Cancellable?
-
-  /// Guards `queue`. Events arrive from any thread; `reducerLock` guards only the drain.
-  private let queueLock = NSLock()
-  private var queue = QueueState()
+  private let queue: Mutex<Queue>
+  /// The drain lock. Nothing waits for it: a caller either takes it at once or leaves.
+  private let loop: Mutex<Loop>
+  /// A copy of the newest state, so that `state` is readable inside the drain.
+  private let current: Mutex<State>
   private let reducer: Reducer<State, Event>
-  private let feedbacks: [Feedback<State, Event>]
-  private let sink: S
   private let effects: EffectRoot
-  private lazy var eventConsumer = FeedbackEventConsumer<Event>(
-    process: { [weak self] event, token in self?.process(event, for: token) },
-    dequeueAllEvents: { [weak self] token in self?.dequeueAllEvents(for: token) }
-  )
+  private let input = Token()
 
   init(
     state: State,
-    feedbacks: [Feedback<State, Event>],
-    sink: S,
     reducer: Reducer<State, Event>,
-    effectExecutor: (any TaskExecutor)?
+    feedbacks: [Feedback<State, Event>],
+    effects: EffectRoot
   ) {
-    self.effects = EffectRoot(executor: effectExecutor)
-    self.state = state
-    self.feedbacks = feedbacks
-    self.sink = sink
+    self.queue = Mutex(Queue(commands: [.start(feedbacks)]))
+    self.loop = Mutex(Loop(state: state))
+    self.current = Mutex(state)
     self.reducer = reducer
+    self.effects = effects
+    drain()
   }
 
-  func bootstrap() {
-    reducerLock.lock()
-    defer { reducerLock.unlock() }
+  var state: State {
+    current.withLock { $0 }
+  }
 
-    guard !hasStarted else { return }
-    hasStarted = true
-    self.cancelable = feedbacks.map {
-      $0.run(
-        FeedbackInput(updates: stateDidChange.eraseToAnyPublisher()),
-        FeedbackOutput(consumer: eventConsumer, root: effects)
-      )
+  func send(_ event: Event) {
+    send(event, for: input)
+  }
+
+  /// Calls `onState` with the current state, then with every later state. The first call is
+  /// made before this method returns, unless another thread holds the drain.
+  func observe(
+    onState: @escaping @Sendable (State) -> Void,
+    onEnd: @escaping @Sendable () -> Void
+  ) -> StoreObservation {
+    let observer = StateObserver(onState: onState, onEnd: onEnd)
+    if !run(.attach(observer)) { onEnd() }
+    return StoreObservation { [weak self] in
+      if observer.cancel() { _ = self?.run(.detach(observer)) }
     }
-    _ = self.sink.receive(state)
-    stateDidChange.send((state, nil))
-    drainEvents()
   }
 
-  func request(_ demand: Subscribers.Demand) {}
-
-  func cancel() {
-    stateDidChange.send(completion: .finished)
-    cancelable?.cancel()
+  /// Ends the loop: drops the queued events, refuses later ones, and cancels every effect.
+  /// It does not wait for a drain on another thread; that drain stops after its current command.
+  func end() {
     effects.cancel()
-    queueLock.withLock {
-      queue.isOuterLifetimeEnded = true
+    queue.withLock {
+      $0.isEnded = true
+      $0.commands.append(.end)
     }
+    drain()
   }
 
-  private func process(_ event: Event, for token: Token) {
-    enqueue(event, for: token)
-    drainIfPossible()
+  private func send(_ event: Event, for token: Token) {
+    _ = run(.event(event, token))
   }
 
-  private func drainIfPossible() {
-    if reducerLock.try() { drainHoldingLock() }
+  private func run(_ command: Command) -> Bool {
+    guard queue.withLock({ $0.add(command) }) else { return false }
+    drain()
+    return true
   }
 
-  /// Call only while holding `reducerLock`. Releases it before it returns.
-  private func drainHoldingLock() {
+  private func drain() {
     repeat {
-      drainEvents()
-      reducerLock.unlock()
-    } while queueLock.withLock({ queue.hasEvents }) && reducerLock.try()
+      let didDrain: Void? = loop.withLockIfAvailable { loop in
+        while let command = queue.withLock({ $0.next() }) {
+          perform(command, in: &loop)
+        }
+      }
+      guard didDrain != nil else { return }
+    } while queue.withLock { !$0.commands.isEmpty }
     // ^^^
-    // Restart the event draining after we unlock the reducer lock, iff:
-    //
-    // 1. the queue still has unprocessed events; and
-    // 2. no concurrent actor has taken the reducer lock, which implies no event draining would be started
-    //    unless we take active action.
-    //
-    // This eliminates a race condition in the following sequence of operations:
+    // Drain again after the unlock when the queue has commands. This closes a race:
     //
     // |              Thread A              |              Thread B              |
     // |------------------------------------|------------------------------------|
-    // |     concurrent dequeue: no item    |                                    |
-    // |                                    |         concurrent enqueue         |
-    // |                                    |         trylock lock: BUSY         |
-    // |            unlock lock             |                                    |
-    // |                                    |                                    |
-    // |             <<<  The enqueued event is left unprocessed. >>>            |
+    // |      takes a command: none left    |                                    |
+    // |                                    |          adds a command            |
+    // |                                    |       tries the lock: BUSY         |
+    // |              unlocks               |                                    |
     //
-    // The trylock-unlock duo has a synchronize-with relationship, which ensures that Thread A must see any
-    // concurrent enqueue that *happens before* the trylock.
+    // Without the check, the command of thread B stays in the queue. With it, thread A sees
+    // every command that was added before the failed try of thread B.
   }
 
-  private func dequeueAllEvents(for token: Token) {
-    queueLock.withLock {
-      queue.events.removeAll(where: { _, t in t == token })
-    }
-  }
-
-  private func enqueue(_ event: Event, for token: Token) {
-    queueLock.withLock { queue.events.append((event, token)) }
-  }
-
-  private func dequeue() -> Event? {
-    queueLock.withLock {
-      guard !queue.isOuterLifetimeEnded, !queue.events.isEmpty else {
-        return nil
+  private func perform(_ command: Command, in loop: inout Loop) {
+    switch command {
+    case let .start(feedbacks):
+      let output = FeedbackOutput<Event>(root: effects) { [weak self] event, token in
+        self?.send(event, for: token)
       }
-      return queue.events.removeFirst().0
-    }
-  }
-
-  private func drainEvents() {
-    // Drain any recursively produced events.
-    while let next = dequeue() {
-      consume(next)
-    }
-  }
-
-  private func consume(_ event: Event) {
-    reducer(&state, event)
-    _ = sink.receive(state)
-    stateDidChange.send((state, event))
-  }
-}
-
-public extension Publisher where Failure == Never {
-  func enqueue(to output: FeedbackOutput<Output>) -> Publishers.Enqueue<Self> {
-    return Publishers.Enqueue(upstream: self, output: output)
-  }
-}
-
-public extension Publishers {
-  struct Enqueue<Upstream: Publisher>: Publisher where Upstream.Failure == Never {
-    public typealias Output = Never
-    public typealias Failure = Never
-    private let upstream: Upstream
-    private let output: FeedbackOutput<Upstream.Output>
-
-    init(upstream: Upstream, output: FeedbackOutput<Upstream.Output>) {
-      self.upstream = upstream
-      self.output = output
-    }
-
-    public func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
-      let token = Token()
-      self.upstream.handleEvents(
-        receiveOutput: { value in
-          self.output.consumer.process(value, for: token)
-        },
-        receiveCancel: {
-          self.output.consumer.dequeueAllEvents(for: token)
-        }
-      )
-      .flatMap { _ -> Empty<Never, Never> in
-        Empty()
-      }
-      .receive(subscriber: subscriber)
+      loop.feedbacks = feedbacks.map { $0.start(output) }
+      for feedback in loop.feedbacks { feedback.receive(loop.state, nil) }
+    case let .event(event, token):
+      guard !token.isClosed else { return }
+      reducer(&loop.state, event)
+      let state = loop.state
+      current.withLock { $0 = state }
+      for observer in loop.observers { observer.receive(state) }
+      for feedback in loop.feedbacks { feedback.receive(state, event) }
+    case let .attach(observer):
+      loop.observers.append(observer)
+      observer.receive(loop.state)
+    case let .detach(observer):
+      loop.observers.removeAll { $0 === observer }
+    case .end:
+      for feedback in loop.feedbacks { feedback.cancel() }
+      for observer in loop.observers { observer.finish() }
+      loop.feedbacks = []
+      loop.observers = []
     }
   }
 }
