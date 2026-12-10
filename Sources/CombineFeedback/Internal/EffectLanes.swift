@@ -226,6 +226,21 @@ extension Feedback {
     return { { _, event in event.flatMap(casePath.extract).map(Optional.some) } }
   }
 
+  /// The payload of each matching event that `isAccepted` approves. `isAccepted` gets the state
+  /// after the reduction of that event.
+  static func events<Payload: Sendable>(
+    on casePath: CaseKeyPath<Event, Payload>,
+    where isAccepted: @escaping @Sendable (State, Payload) -> Bool
+  ) -> LaneItems<State, Event, Payload> where Event: CasePathable {
+    let casePath = AnyCasePath(casePath)
+    return {
+      { state, event in
+        guard let payload = event.flatMap(casePath.extract), isAccepted(state, payload) else { return nil }
+        return .some(payload)
+      }
+    }
+  }
+
   /// Runs `effect` for the items of each update under `policy`, on the store's effect root.
   static func lane<Item: Sendable>(
     _ policy: LanePolicy,

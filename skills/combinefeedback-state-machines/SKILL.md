@@ -211,6 +211,9 @@ What follows from it:
     newest waiting value runs after it.
   - Merge (`OnEventMerged`) for independent commands, such as deletes: every event runs
     its effect at once, and none is cancelled or dropped.
+    When the reducer accepts only some commands (one at a time for each item), give the
+    lane a `where:` predicate. It reads the state after the reduction, so a rejected
+    command starts no effect.
   Any other policy needs a new named lane in the library, not a change to these lanes.
 - When a command reports back through a callback, model the wait as a state
   (`starting`, `stopping`) and leave it on the callback's event. Code after the command

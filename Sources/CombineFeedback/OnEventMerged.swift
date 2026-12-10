@@ -30,6 +30,24 @@ public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Pay
     self.init(eventCasePath) { _ in await effect() }
   }
 
+  /// Runs the effect only for the events that `isAccepted` approves.
+  ///
+  /// Use it when the reducer decides which commands it accepts, for example one command at a time
+  /// for each package. `isAccepted` gets the state after the reduction of the event, and the
+  /// payload of the event. It runs in the loop, so it must be short and must not block. An event
+  /// that it rejects starts no effect.
+  public init(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    where isAccepted: @escaping @Sendable (State, Payload) -> Bool,
+    _ effect: @escaping @Sendable (Payload) async -> Event
+  ) {
+    feedback = .lane(
+      .merged,
+      items: Feedback.events(on: eventCasePath, where: isAccepted),
+      effect: EffectRun.async(effect)
+    )
+  }
+
   public func _resolve() -> ResolvedMachine<State, Event> {
     feedback._resolve()
   }

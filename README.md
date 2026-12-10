@@ -161,7 +161,7 @@ struct MoviesView: View {
 ```
 When we send `.fetchNext` event, it goes to `Reducer`, where we put our system into `.loading` state. That state can derive a request, and `OnChange` observes that request, including the initial state, skips repeated values, and cancels in-flight work when the request changes or becomes `nil`.
 
-`OnChange` and `OnEvent` are latest-wins. A new value or matching event cancels the running effect, drops its output, and starts the new effect at once. The lane never waits for the old effect to end. Swift task cancellation is cooperative, so an async effect that ignores cancellation can still run beside the new one. Its output never reaches the reducer. When two effects must not use one resource at the same time, serialize them at the resource owner (for example, an actor that owns the engine). Two named lanes cover the other common policies. `OnChangeConflated` runs one effect at a time, never cancels it, and runs only the newest value that arrived meanwhile; use it for work a cancel cannot undo, such as a write. `OnEventMerged` runs the effect of every matching event at once and cancels none; use it for independent commands, such as deletes.
+`OnChange` and `OnEvent` are latest-wins. A new value or matching event cancels the running effect, drops its output, and starts the new effect at once. The lane never waits for the old effect to end. Swift task cancellation is cooperative, so an async effect that ignores cancellation can still run beside the new one. Its output never reaches the reducer. When two effects must not use one resource at the same time, serialize them at the resource owner (for example, an actor that owns the engine). Two named lanes cover the other common policies. `OnChangeConflated` runs one effect at a time, never cancels it, and runs only the newest value that arrived meanwhile; use it for work a cancel cannot undo, such as a write. `OnEventMerged` runs the effect of every matching event at once and cancels none; use it for independent commands, such as deletes. Its `where:` form takes a predicate over the state after the reduction and the payload, so a command that the reducer rejected starts no effect.
 
 ```swift
 struct Movies: StateMachine {
@@ -230,6 +230,7 @@ Every effect is an `async` closure or an `AsyncSequence`. An effect cannot throw
 | `OnEvent(\.case) { payload in event }` | same; synchronous, inside the loop | none |
 | `OnChangeConflated(of:) { value async in event }` | when the projected value changes | one at a time, newest waiting value |
 | `OnEventMerged(\.case) { payload async in event }` | for each matching event | all at once, none cancelled |
+| `OnEventMerged(\.case, where: { state, payload in Bool }) { payload async in event }` | for each matching event that the predicate accepts; the predicate reads the state after the reduction | all at once, none cancelled |
 | `OnStoreStart { sequence }` | once, when the feedback starts | runs until it ends or the store goes away |
 | `SideEffect { state, event async in }` | after the reducer, for real events | all at once, sends no event |
 | `SideEffect(synchronous:) { state, event in }` | same; synchronous, inside the loop | sends no event |
