@@ -1,6 +1,5 @@
 import CasePaths
-import Combine
-@testable import CombineFeedback
+import CombineFeedback
 import XCTest
 
 /// The contract of the async `OnChange` and `OnEvent` lanes: they are latest-wins. On a new
@@ -12,14 +11,13 @@ import XCTest
 /// A check that the old output never arrives uses an inverted expectation. The window only
 /// decides how soon a broken lane is caught. A correct lane never delivers the old output,
 /// so the window cannot make a good run fail.
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 final class AsyncEffectOrderingTests: XCTestCase {
-  private let input = PassthroughSubject<LaneEvent, Never>()
-  private var cancellable: AnyCancellable?
+  private var store: Store<LaneState, LaneEvent>?
+  private var observation: StoreObservation?
 
   override func tearDown() {
-    cancellable?.cancel()
-    cancellable = nil
+    observation = nil
+    store = nil
     super.tearDown()
   }
 
@@ -49,11 +47,7 @@ final class AsyncEffectOrderingTests: XCTestCase {
     )
   }
 
-  func test_onChange_asyncSequence_starts_the_new_iteration_while_the_old_one_ignores_cancellation() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onChange_asyncSequence_starts_the_new_iteration_while_the_old_one_ignores_cancellation() async {
     let probe = EffectProbe(blocking: ["a"])
     await assertNewEffectStartsWhileOldOneRuns(
       probe: probe,
@@ -64,11 +58,7 @@ final class AsyncEffectOrderingTests: XCTestCase {
     )
   }
 
-  func test_onChange_asyncSequence_with_nonOptional_projection_starts_the_new_iteration_while_the_old_one_ignores_cancellation() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onChange_asyncSequence_with_nonOptional_projection_starts_the_new_iteration_while_the_old_one_ignores_cancellation() async {
     let probe = EffectProbe(blocking: ["a"])
     await assertNewEffectStartsWhileOldOneRuns(
       probe: probe,
@@ -91,11 +81,7 @@ final class AsyncEffectOrderingTests: XCTestCase {
     )
   }
 
-  func test_onChange_asyncSequence_delivers_only_the_latest_of_two_quick_changes() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onChange_asyncSequence_delivers_only_the_latest_of_two_quick_changes() async {
     let probe = EffectProbe(blocking: ["a", "b"])
     await assertOnlyTheLatestOfQuickChangesIsDelivered(
       probe: probe,
@@ -111,22 +97,23 @@ final class AsyncEffectOrderingTests: XCTestCase {
     let probe = EffectProbe(blocking: ["a", "b"])
     let tap = StateTap()
     let aStarted = probe.watch("a.start")
-    cancellable = makeSystem(
+    start(
       initial: LaneState(request: "a"),
       effect: OnChange<LaneState, LaneEvent, String>(of: \.request) { request async in
         await probe.run(request)
         return .response(request)
       }
-    ).sink { tap.receive($0) }
+    )
+    observation = store?.observe { tap.receive($0) }
     await fulfillment(of: [aStarted], timeout: 1)
 
     let bStarted = probe.watch("b.start")
-    input.send(.setRequest("b"))
+    store?.send(event: .setRequest("b"))
     await fulfillment(of: [bStarted], timeout: 1)
 
     let cStarted = probe.watch("c.start")
     let cDelivered = tap.expect(values: ["c"])
-    input.send(.setRequest("c"))
+    store?.send(event: .setRequest("c"))
     await fulfillment(of: [cStarted, cDelivered], timeout: 1)
     XCTAssertEqual(probe.log, ["a.start", "b.start", "c.start", "c.end"])
 
@@ -169,11 +156,7 @@ final class AsyncEffectOrderingTests: XCTestCase {
     )
   }
 
-  func test_onEvent_asyncSequence_starts_the_new_iteration_while_the_old_one_ignores_cancellation() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onEvent_asyncSequence_starts_the_new_iteration_while_the_old_one_ignores_cancellation() async {
     let probe = EffectProbe(blocking: ["a"])
     await assertNewEffectStartsWhileOldOneRuns(
       probe: probe,
@@ -197,11 +180,7 @@ final class AsyncEffectOrderingTests: XCTestCase {
     )
   }
 
-  func test_onEvent_asyncSequence_delivers_only_the_latest_of_two_quick_events() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onEvent_asyncSequence_delivers_only_the_latest_of_two_quick_events() async {
     let probe = EffectProbe(blocking: ["a", "b"])
     await assertOnlyTheLatestOfQuickChangesIsDelivered(
       probe: probe,
@@ -230,16 +209,17 @@ final class AsyncEffectOrderingTests: XCTestCase {
   ) async where Effect.State == LaneState, Effect.Event == LaneEvent {
     let tap = StateTap()
     let aStarted = probe.watch("a.start")
-    cancellable = makeSystem(initial: initial, effect: effect).sink { tap.receive($0) }
+    start(initial: initial, effect: effect)
+    observation = store?.observe { tap.receive($0) }
     if let firstEvent {
-      input.send(firstEvent)
+      store?.send(event: firstEvent)
     }
     await fulfillment(of: [aStarted], timeout: 1)
 
     // "a" is still blocked here. A lane that waits for it would never start "b".
     let bStarted = probe.watch("b.start")
     let bDelivered = tap.expect(values: ["b"])
-    input.send(secondEvent)
+    store?.send(event: secondEvent)
     await fulfillment(of: [bStarted, bDelivered], timeout: 1)
     XCTAssertEqual(
       probe.log, ["a.start", "b.start", "b.end"],
@@ -263,16 +243,17 @@ final class AsyncEffectOrderingTests: XCTestCase {
   ) async where Effect.State == LaneState, Effect.Event == LaneEvent {
     let tap = StateTap()
     let aStarted = probe.watch("a.start")
-    cancellable = makeSystem(initial: initial, effect: effect).sink { tap.receive($0) }
+    start(initial: initial, effect: effect)
+    observation = store?.observe { tap.receive($0) }
     if let firstEvent {
-      input.send(firstEvent)
+      store?.send(event: firstEvent)
     }
     await fulfillment(of: [aStarted], timeout: 1)
 
     let cStarted = probe.watch("c.start")
     let cDelivered = tap.expect(values: ["c"])
-    input.send(.setRequest("b"))
-    input.send(.setRequest("c"))
+    store?.send(event: .setRequest("b"))
+    store?.send(event: .setRequest("c"))
     await fulfillment(of: [cStarted, cDelivered], timeout: 1)
     XCTAssertFalse(
       probe.log.contains("a.end"),
@@ -309,32 +290,16 @@ final class AsyncEffectOrderingTests: XCTestCase {
     )
   }
 
-  private func makeSystem<Effect: StateMachine>(
+  private func start<Effect: StateMachine>(
     initial: LaneState,
     effect: Effect
-  ) -> AnyPublisher<LaneState, Never> where Effect.State == LaneState, Effect.Event == LaneEvent {
-    let input = self.input
-    return Publishers.system(
+  ) where Effect.State == LaneState, Effect.Event == LaneEvent {
+    store = Store(
       initial: initial,
       machine: Machine<LaneState, LaneEvent> {
-        Reducer { (state: inout LaneState, event: LaneEvent) in
-          switch event {
-          case let .setRequest(request):
-            state.request = request
-          case let .response(value):
-            state.values.append(value)
-          case .ping:
-            break
-          }
-        }
-
-        Feedback<LaneState, LaneEvent>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
+        laneReducer
         effect
       }
     )
   }
 }
-

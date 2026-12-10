@@ -1,5 +1,4 @@
 import CasePaths
-import Combine
 import CombineFeedback
 import CombineFeedbackTest
 import XCTest
@@ -12,7 +11,7 @@ private enum SyncCheckEvent: Equatable, Sendable {
 }
 
 private struct SyncEventCheckMachine: StateMachine {
-  struct State: Equatable {
+  struct State: Equatable, Sendable {
     var logged: [Int] = []
   }
 
@@ -34,7 +33,7 @@ private struct SyncEventCheckMachine: StateMachine {
 }
 
 private struct SyncPayloadCheckMachine: StateMachine {
-  struct State: Equatable {
+  struct State: Equatable, Sendable {
     var logged: [Int] = []
   }
 
@@ -63,7 +62,7 @@ private struct SyncPayloadCheckMachine: StateMachine {
 }
 
 private struct SyncChangeCheckMachine: StateMachine {
-  struct State: Equatable {
+  struct State: Equatable, Sendable {
     var page = 0
     var logged: [Int] = []
   }
@@ -130,13 +129,6 @@ final class SyncOverloadResolutionTests: XCTestCase {
     store.send(.setPage(3))
     await store.wait { $0.logged == [0, 3] }
     XCTAssertEqual(store.state.logged, [0, 3])
-  }
-
-  func testPublisherClosureStillBindsToPublisherOverload() {
-    let machine = OnEvent<Void, SyncCheckEvent, Int>(\.logPage) { (value: Int) -> Just<SyncCheckEvent> in
-      Just(.logPage(value))
-    }
-    _ = machine._resolve()
   }
 
   func testAsyncClosureStillResolves() {

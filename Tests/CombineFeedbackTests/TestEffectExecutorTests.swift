@@ -1,5 +1,4 @@
 import CasePaths
-import Combine
 import CombineFeedback
 import CombineFeedbackTest
 import Foundation
@@ -57,10 +56,6 @@ private actor DefaultActorGate {
 @MainActor
 private func mainActorPing() {}
 
-
-// The machines are built in nonisolated functions on purpose. An effect closure that is formed
-// inside a `@MainActor` test inherits `@MainActor` and hops to the main actor, which the test
-// holds. See `test_an_effect_closure_formed_on_the_MainActor_hops_to_it`.
 
 private func echoMachine(gate: DefaultActorGate? = nil) -> some StateMachine<EffectState, EffectEvent> {
   Machine {
@@ -234,15 +229,36 @@ final class TestEffectExecutorTests: XCTestCase {
     XCTAssertEqual(progress.value, ["after main actor"])
   }
 
-  /// A closure formed in a `@MainActor` context is main-actor isolated, so the effect leaves
-  /// the executor. This is the same hop as a `@MainActor` step inside an effect.
-  func test_an_effect_closure_formed_on_the_MainActor_hops_to_it() async {
+  /// An effect closure is `@Sendable`, so it does not take the isolation of the code that forms
+  /// it. A closure formed in this `@MainActor` test runs on the effect executor.
+  func test_an_effect_closure_formed_on_the_MainActor_stays_on_the_executor() {
     let executor = TestEffectExecutor()
     let store = Store(
       initial: EffectState(),
       machine: Machine {
         effectReducer()
         OnChange<EffectState, EffectEvent, String>(of: \.request) { request async in
+          .response(request)
+        }
+      },
+      effects: executor
+    )
+
+    store.send(event: .setRequest("a"))
+    executor.runCurrent()
+
+    XCTAssertEqual(store.state.responses, ["a"])
+  }
+
+  /// An effect that needs the main actor says so in its closure. It then leaves the executor.
+  /// This is the same hop as a `@MainActor` step inside an effect.
+  func test_an_effect_closure_marked_MainActor_hops_to_it() async {
+    let executor = TestEffectExecutor()
+    let store = Store(
+      initial: EffectState(),
+      machine: Machine {
+        effectReducer()
+        OnChange<EffectState, EffectEvent, String>(of: \.request) { @MainActor request async in
           .response(request)
         }
       },

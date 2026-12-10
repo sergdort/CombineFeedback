@@ -1,4 +1,3 @@
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 actor AsyncGate {
   private var continuations: [CheckedContinuation<Void, Never>] = []
   private var isOpen = false

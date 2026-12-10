@@ -1,4 +1,3 @@
-@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
 struct ArrayAsyncSequence<Element: Sendable>: AsyncSequence, Sendable {
   typealias Failure = Never
 

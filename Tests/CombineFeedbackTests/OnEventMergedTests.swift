@@ -1,19 +1,17 @@
 import CasePaths
-import Combine
-@testable import CombineFeedback
+import CombineFeedback
 import XCTest
 
 /// The contract of `OnEventMerged`: every matching event runs its effect, the effects run at the
-/// same time, none is cancelled, and every output is delivered. Tearing the system down cancels
-/// the running effects.
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
+/// same time, none is cancelled, and every output is delivered. Dropping the store cancels the
+/// running effects.
 final class OnEventMergedTests: XCTestCase {
-  private let input = PassthroughSubject<LaneEvent, Never>()
-  private var cancellable: AnyCancellable?
+  private var store: Store<LaneState, LaneEvent>?
+  private var observation: StoreObservation?
 
   override func tearDown() {
-    cancellable?.cancel()
-    cancellable = nil
+    observation = nil
+    store = nil
     super.tearDown()
   }
 
@@ -22,11 +20,12 @@ final class OnEventMergedTests: XCTestCase {
     let tap = StateTap()
     let started = probe.watch("a.start", "b.start", "c.start")
     started.expectedFulfillmentCount = 3
-    cancellable = makeSystem(effect: asyncEffect(probe)).sink { tap.receive($0) }
+    start(effect: asyncEffect(probe))
+    observation = store?.observe { tap.receive($0) }
 
-    input.send(.setRequest("a"))
-    input.send(.setRequest("b"))
-    input.send(.setRequest("c"))
+    store?.send(event: .setRequest("a"))
+    store?.send(event: .setRequest("b"))
+    store?.send(event: .setRequest("c"))
     await fulfillment(of: [started], timeout: 1)
 
     // Release in the order b, c, a, so the order of the outputs is known.
@@ -43,14 +42,14 @@ final class OnEventMergedTests: XCTestCase {
     await fulfillment(of: [all], timeout: 1)
   }
 
-  func test_teardown_cancels_the_running_effects() async {
+  func test_dropping_the_store_cancels_the_running_effects() async {
     let probe = EffectProbe(blocking: ["a", "b"])
     let sawCancellation = LockedArray<Bool>()
     let started = probe.watch("a.start", "b.start")
     started.expectedFulfillmentCount = 2
     let checked = expectation(description: "both effects checked for cancellation")
     checked.expectedFulfillmentCount = 2
-    cancellable = makeSystem(
+    start(
       effect: OnEventMerged<LaneState, LaneEvent, String?>(\.setRequest) { request async in
         let name = request ?? "nil"
         await probe.run(name)
@@ -58,13 +57,12 @@ final class OnEventMergedTests: XCTestCase {
         checked.fulfill()
         return .response(name)
       }
-    ).sink { _ in }
-    input.send(.setRequest("a"))
-    input.send(.setRequest("b"))
+    )
+    store?.send(event: .setRequest("a"))
+    store?.send(event: .setRequest("b"))
     await fulfillment(of: [started], timeout: 1)
 
-    cancellable?.cancel()
-    cancellable = nil
+    store = nil
     await probe.release("a")
     await probe.release("b")
     await fulfillment(of: [checked], timeout: 1)
@@ -81,28 +79,13 @@ final class OnEventMergedTests: XCTestCase {
     }
   }
 
-  private func makeSystem<Effect: StateMachine>(
+  private func start<Effect: StateMachine>(
     effect: Effect
-  ) -> AnyPublisher<LaneState, Never> where Effect.State == LaneState, Effect.Event == LaneEvent {
-    let input = self.input
-    return Publishers.system(
+  ) where Effect.State == LaneState, Effect.Event == LaneEvent {
+    store = Store(
       initial: LaneState(),
       machine: Machine<LaneState, LaneEvent> {
-        Reducer { (state: inout LaneState, event: LaneEvent) in
-          switch event {
-          case let .setRequest(request):
-            state.request = request
-          case let .response(value):
-            state.values.append(value)
-          case .ping:
-            break
-          }
-        }
-
-        Feedback<LaneState, LaneEvent>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
+        laneReducer
         effect
       }
     )
