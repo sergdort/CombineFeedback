@@ -23,7 +23,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   private let reducer: Reducer<State, Event>
   private let feedbacks: [Feedback<State, Event>]
   private let sink: S
-  private let effectExecutor: (any TaskExecutor)?
+  private let effects: EffectRoot
   private lazy var eventConsumer = FeedbackEventConsumer<Event>(
     process: { [weak self] event, token in self?.process(event, for: token) },
     dequeueAllEvents: { [weak self] token in self?.dequeueAllEvents(for: token) }
@@ -36,7 +36,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     reducer: Reducer<State, Event>,
     effectExecutor: (any TaskExecutor)?
   ) {
-    self.effectExecutor = effectExecutor
+    self.effects = EffectRoot(executor: effectExecutor)
     self.state = state
     self.feedbacks = feedbacks
     self.sink = sink
@@ -52,7 +52,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
     self.cancelable = feedbacks.map {
       $0.run(
         FeedbackInput(updates: stateDidChange.eraseToAnyPublisher()),
-        FeedbackOutput(consumer: eventConsumer, effectExecutor: effectExecutor)
+        FeedbackOutput(consumer: eventConsumer, root: effects)
       )
     }
     _ = self.sink.receive(state)
@@ -65,6 +65,7 @@ final class Floodgate<State, Event, S: Subscriber>: Subscription where S.Input =
   func cancel() {
     stateDidChange.send(completion: .finished)
     cancelable?.cancel()
+    effects.cancel()
     queueLock.withLock {
       queue.isOuterLifetimeEnded = true
     }
