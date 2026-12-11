@@ -100,6 +100,9 @@ private func machine(_ policy: LanePolicy, world: World) -> Machine<ModelState, 
       case let .output(run, value): world.didReduce(value, of: run)
       case let .open(item): if state.child == nil { state.child = ChildState(request: item) }
       case .close: state.child = nil
+      // Recorded here, not in the child: the record must show an output that passes the loop
+      // after the child is gone.
+      case let .child(.output(run, value)): world.didReduce(value, of: run)
       case .child, .ping: break
       }
     }
@@ -112,7 +115,7 @@ private func machine(_ policy: LanePolicy, world: World) -> Machine<ModelState, 
       Reducer<ChildState, ChildEvent> { state, event in
         switch event {
         case let .set(item): state.request = item
-        case let .output(run, value): world.didReduce(value, of: run)
+        case .output: break
         }
       }
       LaneMachine<ChildState, ChildEvent>(

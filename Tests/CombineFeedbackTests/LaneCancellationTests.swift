@@ -168,6 +168,91 @@ import Testing
 
   /// A conflated lane that was cancelled while a value waited must not stay busy: the child that
   /// opens next runs its own values.
+  // MARK: An effect that ends before its lane is cancelled
+
+  @Test func aClosedChildDropsTheQueuedEventOfALatestEffectThatHasEnded() async {
+    let probe = EffectProbe()
+    let store = TestStore(
+      initial: LaneParentState(child: LaneState(request: "a")),
+      machine: parentMachine(
+        OnChange<LaneState, LaneEvent, String>(of: \.request) { request async in
+          await probe.run(request)
+          return .response(request)
+        }
+      )
+    )
+    await store.runCurrent()
+
+    closeAndOpenTheChildWhileTheEffectEnds("a", of: store, probe: probe)
+
+    #expect(probe.log == ["a.start", "a.end"])
+    #expect(store.state.child?.values == [])
+  }
+
+  @Test func aClosedChildDropsTheQueuedEventOfAMergedEffectThatHasEnded() async {
+    let probe = EffectProbe()
+    let store = TestStore(
+      initial: LaneParentState(child: LaneState()),
+      machine: parentMachine(
+        OnEventMerged<LaneState, LaneEvent, String?>(\.setRequest) { request async in
+          await probe.run(request ?? "nil")
+          return .response(request ?? "nil")
+        }
+      )
+    )
+    store.send(.child(.setRequest("a")))
+    await store.runCurrent()
+
+    closeAndOpenTheChildWhileTheEffectEnds("a", of: store, probe: probe)
+
+    #expect(probe.log == ["a.start", "a.end"])
+    #expect(store.state.child?.values == [])
+  }
+
+  @Test func aClosedChildDropsTheQueuedEventOfAConflatedEffectThatHasEnded() async {
+    let probe = EffectProbe()
+    let store = TestStore(
+      initial: LaneParentState(child: LaneState(request: "a")),
+      machine: parentMachine(
+        OnChangeConflated<LaneState, LaneEvent, String>(of: \.request) { request async in
+          await probe.run(request)
+          return .response(request)
+        }
+      )
+    )
+    await store.runCurrent()
+
+    closeAndOpenTheChildWhileTheEffectEnds("a", of: store, probe: probe)
+
+    #expect(probe.log == ["a.start", "a.end"])
+    #expect(store.state.child?.values == [])
+  }
+
+  /// Makes the queue of the loop hold `close`, `open`, then the event of the effect `name`.
+  ///
+  /// A listener runs inside the loop. It queues `close` and `open`, then runs the effect to its
+  /// end, so the event of the effect is queued behind them. When the loop closes the child, the
+  /// run is not in its lane any more: only the lane itself can drop the event. The new child
+  /// would take the event, because it has the same event type.
+  private func closeAndOpenTheChildWhileTheEffectEnds(
+    _ name: String,
+    of store: TestStore<LaneParentState, LaneParentEvent>,
+    probe: EffectProbe
+  ) {
+    let inner = store.store
+    let effects = store.effects
+    let calls = LockedCounter()
+    probe.finish(name)
+
+    let observation = inner.observe { _ in
+      guard calls.increment() == 1 else { return }
+      inner.send(event: .close)
+      inner.send(event: .open(LaneState()))
+      effects.runCurrent()
+    }
+    observation.cancel()
+  }
+
   @Test func aConflatedLaneRunsAgainAfterItWasCancelledWhileAValueWaited() async {
     let probe = EffectProbe()
     let store = TestStore(
