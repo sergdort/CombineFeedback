@@ -2,11 +2,11 @@ import CasePaths
 import Synchronization
 
 enum LanePolicy {
-  /// A new item cancels the running effect and starts at once. `nil` only cancels.
+  /// A new input cancels the running effect and starts at once. `nil` only cancels.
   case latest
-  /// Every item starts its own effect.
+  /// Every input starts its own effect.
   case merged
-  /// One effect at a time. Only the newest waiting item runs. `nil` clears the waiting item.
+  /// One effect at a time. Only the newest waiting input runs. `nil` clears the waiting input.
   case conflated
 }
 
@@ -65,8 +65,8 @@ private final class Run: Sendable {
 ///
 /// A lane holds its runs, and cancels them, in its own way. The core only makes the runs and
 /// runs the effect inside one.
-private struct LaneCore<Item: Sendable, Event: Sendable>: Sendable {
-  typealias Effect = @Sendable (Item, _ emit: @Sendable (Event) -> Void) async -> Void
+private struct LaneCore<Input: Sendable, Event: Sendable>: Sendable {
+  typealias Effect = @Sendable (Input, _ emit: @Sendable (Event) -> Void) async -> Void
 
   let output: FeedbackOutput<Event>
   let effect: Effect
@@ -85,9 +85,9 @@ private struct LaneCore<Item: Sendable, Event: Sendable>: Sendable {
   }
 
   /// A closed token means the run was cancelled, maybe before its task ran.
-  func perform(_ item: Item, in run: Run) async {
+  func perform(_ input: Input, in run: Run) async {
     if !run.token.isClosed {
-      await effect(item) { [output] in output.send($0, run.token) }
+      await effect(input) { [output] in output.send($0, run.token) }
     }
   }
 
@@ -98,37 +98,37 @@ private struct LaneCore<Item: Sendable, Event: Sendable>: Sendable {
   }
 }
 
-/// Runs an effect for the items of one feedback.
+/// Runs an effect for the inputs of one feedback.
 ///
 /// The loop calls `receive` and `cancel` inside the drain. `receive` decides there which run to
 /// start and which to cancel, so the order of the decisions is the order of the events. A run
 /// that is cancelled before its task runs never calls its effect. A lane never waits for a
 /// task to end, so an effect that ignores cancellation delays neither a newer run nor the end
 /// of the store.
-private protocol EffectLane<Item>: Sendable {
-  associatedtype Item: Sendable
-  func receive(_ item: Item?)
+private protocol EffectLane<Input>: Sendable {
+  associatedtype Input: Sendable
+  func receive(_ input: Input?)
   func cancel()
 }
 
-/// A new item cancels the run and starts a new one. `nil` only cancels.
+/// A new input cancels the run and starts a new one. `nil` only cancels.
 ///
 /// The lane keeps its ended run. The events of that run can still wait in the queue, and the
-/// next item must close its token to drop them.
-private final class LatestLane<Item: Sendable, Event: Sendable>: EffectLane {
-  private let core: LaneCore<Item, Event>
+/// next input must close its token to drop them.
+private final class LatestLane<Input: Sendable, Event: Sendable>: EffectLane {
+  private let core: LaneCore<Input, Event>
   private let current = Mutex<Run?>(nil)
 
-  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Item, Event>.Effect) {
+  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Input, Event>.Effect) {
     core = LaneCore(output: output, effect: effect)
   }
 
-  func receive(_ item: Item?) {
+  func receive(_ input: Input?) {
     current.withLock { $0.take() }?.cancel()
-    guard let item else { return }
+    guard let input else { return }
     let run = core.makeRun()
     current.withLock { $0 = run }
-    core.start(run) { [core] in await core.perform(item, in: run) }
+    core.start(run) { [core] in await core.perform(input, in: run) }
   }
 
   func cancel() {
@@ -137,22 +137,22 @@ private final class LatestLane<Item: Sendable, Event: Sendable>: EffectLane {
   }
 }
 
-/// Every item starts its own run. A run leaves the lane when it ends. `nil` does nothing.
-private final class MergedLane<Item: Sendable, Event: Sendable>: EffectLane {
-  private let core: LaneCore<Item, Event>
+/// Every input starts its own run. A run leaves the lane when it ends. `nil` does nothing.
+private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
+  private let core: LaneCore<Input, Event>
   /// The runs in the order they started.
   private let runs = Mutex<[Run]>([])
 
-  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Item, Event>.Effect) {
+  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Input, Event>.Effect) {
     core = LaneCore(output: output, effect: effect)
   }
 
-  func receive(_ item: Item?) {
-    guard let item else { return }
+  func receive(_ input: Input?) {
+    guard let input else { return }
     let run = core.makeRun()
     runs.withLock { $0.append(run) }
     core.start(run) { [self] in
-      await core.perform(item, in: run)
+      await core.perform(input, in: run)
       runs.withLock { $0.removeAll { $0 === run } }
     }
   }
@@ -167,40 +167,40 @@ private final class MergedLane<Item: Sendable, Event: Sendable>: EffectLane {
   }
 }
 
-/// One run at a time. An item that arrives while a run goes waits, and the newest waiting item
-/// runs next. While a run goes, `nil` clears the waiting item. An idle lane ignores `nil`.
-private final class ConflatedLane<Item: Sendable, Event: Sendable>: EffectLane {
+/// One run at a time. An input that arrives while a run goes waits, and the newest waiting input
+/// runs next. While a run goes, `nil` clears the waiting input. An idle lane ignores `nil`.
+private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane {
   private struct State {
     var running: Run?
-    /// The newest item that waits for the running effect to end.
-    var waiting: Item?
+    /// The newest input that waits for the running effect to end.
+    var waiting: Input?
   }
 
-  private let core: LaneCore<Item, Event>
+  private let core: LaneCore<Input, Event>
   private let state = Mutex(State())
 
-  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Item, Event>.Effect) {
+  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Input, Event>.Effect) {
     core = LaneCore(output: output, effect: effect)
   }
 
-  func receive(_ item: Item?) {
+  func receive(_ input: Input?) {
     // An idle lane stays idle until it holds the run, because only the run leaves the lane.
     let run = state.withLock { state -> Run? in
       if state.running != nil {
-        state.waiting = item
+        state.waiting = input
         return nil
       }
-      guard item != nil else { return nil }
+      guard input != nil else { return nil }
       let run = core.makeRun()
       state.running = run
       return run
     }
-    if let run, let item { start(run, item) }
+    if let run, let input { start(run, input) }
   }
 
   func cancel() {
     core.close()
-    // A cancelled lane drops its waiting item, so a run that ignores cancellation does not
+    // A cancelled lane drops its waiting input, so a run that ignores cancellation does not
     // keep it until the run ends.
     let run = state.withLock { state in
       defer { state.waiting = nil }
@@ -209,23 +209,23 @@ private final class ConflatedLane<Item: Sendable, Event: Sendable>: EffectLane {
     run?.cancel()
   }
 
-  private func start(_ run: Run, _ first: Item) {
+  private func start(_ run: Run, _ first: Input) {
     core.start(run) { [self] in
-      var next: Item? = first
-      while let item = next {
-        await core.perform(item, in: run)
+      var next: Input? = first
+      while let input = next {
+        await core.perform(input, in: run)
         next = finish(run)
       }
     }
   }
 
-  /// Returns the waiting item for `run` to execute next. When none waits, the run leaves the
+  /// Returns the waiting input for `run` to execute next. When none waits, the run leaves the
   /// lane. Both happen under one lock, so `receive` sees either a running lane and stores its
-  /// item, or an idle lane and starts a run: no item is lost between the two. A run that the lane
+  /// input, or an idle lane and starts a run: no input is lost between the two. A run that the lane
   /// cancelled is no longer `running`, and leaves nothing to clear.
-  private func finish(_ run: Run) -> Item? {
+  private func finish(_ run: Run) -> Input? {
     state.withLock { state in
-      if let item = state.waiting.take() { return item }
+      if let input = state.waiting.take() { return input }
       if state.running === run { state.running = nil }
       return nil
     }
@@ -234,21 +234,21 @@ private final class ConflatedLane<Item: Sendable, Event: Sendable>: EffectLane {
 
 // MARK: - Building feedbacks from lanes
 
-/// Adapters from the effect forms to the `(Item, emit)` run that a lane executes.
+/// Adapters from the effect forms to the `(Input, emit)` run that a lane executes.
 enum EffectRun {
-  static func async<Item, Event>(
-    _ effect: @escaping @Sendable (Item) async -> Event
-  ) -> @Sendable (Item, @Sendable (Event) -> Void) async -> Void {
-    { item, emit in emit(await effect(item)) }
+  static func async<Input, Event>(
+    _ effect: @escaping @Sendable (Input) async -> Event
+  ) -> @Sendable (Input, @Sendable (Event) -> Void) async -> Void {
+    { input, emit in emit(await effect(input)) }
   }
 
   /// `effect` builds the sequence inside the run, so a run cancelled before it starts builds none.
   /// After a cancel the loop keeps calling `next()` and drops the values: a cancelled `next()` is
   /// how a sequence such as `AsyncStream` learns that its observer is gone.
-  static func sequence<Item, S: AsyncSequence & Sendable>(
-    _ effect: @escaping @Sendable (Item) -> S
-  ) -> @Sendable (Item, @Sendable (S.Element) -> Void) async -> Void where S.Failure == Never {
-    { item, emit in await forward(effect(item), to: emit) }
+  static func sequence<Input, S: AsyncSequence & Sendable>(
+    _ effect: @escaping @Sendable (Input) -> S
+  ) -> @Sendable (Input, @Sendable (S.Element) -> Void) async -> Void where S.Failure == Never {
+    { input, emit in await forward(effect(input), to: emit) }
   }
 
   /// A function, not a loop in the closure above: a `@Sendable` closure cannot capture the type
@@ -261,15 +261,15 @@ enum EffectRun {
   }
 }
 
-/// Makes the function that takes the item of a lane from each update. It returns `nil` when the
-/// update has no item, and `.some(nil)` when an optional projection went to `nil`. Each start of
+/// Makes the function that takes the input of a lane from each update. It returns `nil` when the
+/// update has no input, and `.some(nil)` when an optional projection went to `nil`. Each start of
 /// a feedback makes its own function, so a feedback that starts again sees its first value as new.
-typealias LaneItems<State, Event, Item> = @Sendable () -> @Sendable (State, Event?) -> Item??
+typealias LaneInputs<State, Event, Input> = @Sendable () -> @Sendable (State, Event?) -> Input??
 
 extension Feedback {
   static func changes<Value: Equatable & Sendable>(
     of projection: @escaping @Sendable (State) -> Value
-  ) -> LaneItems<State, Event, Value> {
+  ) -> LaneInputs<State, Event, Value> {
     {
       let next = distinct(projection)
       return { state, _ in next(state).map(Optional.some) }
@@ -278,7 +278,7 @@ extension Feedback {
 
   static func changes<Value: Equatable & Sendable>(
     ofOptional projection: @escaping @Sendable (State) -> Value?
-  ) -> LaneItems<State, Event, Value> {
+  ) -> LaneInputs<State, Event, Value> {
     {
       let next = distinct(projection)
       return { state, _ in next(state) }
@@ -287,7 +287,7 @@ extension Feedback {
 
   static func events<Payload: Sendable>(
     on casePath: CaseKeyPath<Event, Payload>
-  ) -> LaneItems<State, Event, Payload> where Event: CasePathable {
+  ) -> LaneInputs<State, Event, Payload> where Event: CasePathable {
     let casePath = AnyCasePath(casePath)
     return { { _, event in event.flatMap(casePath.extract).map(Optional.some) } }
   }
@@ -297,7 +297,7 @@ extension Feedback {
   static func events<Payload: Sendable>(
     on casePath: CaseKeyPath<Event, Payload>,
     where isAccepted: @escaping @Sendable (State, Payload) -> Bool
-  ) -> LaneItems<State, Event, Payload> where Event: CasePathable {
+  ) -> LaneInputs<State, Event, Payload> where Event: CasePathable {
     let casePath = AnyCasePath(casePath)
     return {
       { state, event in
@@ -307,33 +307,33 @@ extension Feedback {
     }
   }
 
-  /// Runs `effect` for the items of each update under `policy`, on the store's effect executor.
-  static func lane<Item: Sendable>(
+  /// Runs `effect` for the inputs of each update under `policy`, on the store's effect executor.
+  static func lane<Input: Sendable>(
     _ policy: LanePolicy,
-    items: @escaping LaneItems<State, Event, Item>,
-    effect: @escaping @Sendable (Item, @Sendable (Event) -> Void) async -> Void
+    inputs: @escaping LaneInputs<State, Event, Input>,
+    effect: @escaping @Sendable (Input, @Sendable (Event) -> Void) async -> Void
   ) -> Feedback {
     switch policy {
     case .latest:
-      running(items) { LatestLane(output: $0, effect: effect) }
+      running(inputs) { LatestLane(output: $0, effect: effect) }
     case .merged:
-      running(items) { MergedLane(output: $0, effect: effect) }
+      running(inputs) { MergedLane(output: $0, effect: effect) }
     case .conflated:
-      running(items) { ConflatedLane(output: $0, effect: effect) }
+      running(inputs) { ConflatedLane(output: $0, effect: effect) }
     }
   }
 
-  /// Makes a lane for each start of the feedback and gives it the items of each update.
-  private static func running<Item: Sendable, Lane: EffectLane<Item>>(
-    _ items: @escaping LaneItems<State, Event, Item>,
+  /// Makes a lane for each start of the feedback and gives it the inputs of each update.
+  private static func running<Input: Sendable, Lane: EffectLane<Input>>(
+    _ inputs: @escaping LaneInputs<State, Event, Input>,
     makeLane: @escaping @Sendable (FeedbackOutput<Event>) -> Lane
   ) -> Feedback {
     Feedback { output in
       let lane = makeLane(output)
-      let next = items()
+      let next = inputs()
       return RunningFeedback(
         receive: { state, event in
-          if let item = next(state, event) { lane.receive(item) }
+          if let input = next(state, event) { lane.receive(input) }
         },
         cancel: lane.cancel
       )
@@ -341,16 +341,16 @@ extension Feedback {
   }
 
   /// Runs `effect` inline in the drain and sends its event at once. It starts no task.
-  static func inline<Item: Sendable>(
-    items: @escaping LaneItems<State, Event, Item>,
-    effect: @escaping @Sendable (Item) -> Event
+  static func inline<Input: Sendable>(
+    inputs: @escaping LaneInputs<State, Event, Input>,
+    effect: @escaping @Sendable (Input) -> Event
   ) -> Feedback {
     Feedback { output in
       let token = Token()
-      let next = items()
+      let next = inputs()
       return RunningFeedback(
         receive: { state, event in
-          if case let item?? = next(state, event) { output.send(effect(item), token) }
+          if case let input?? = next(state, event) { output.send(effect(input), token) }
         },
         cancel: token.close
       )

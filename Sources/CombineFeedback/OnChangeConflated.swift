@@ -24,14 +24,14 @@ public struct OnChangeConflated<State: Sendable, Event: Sendable, Value: Equatab
     of projection: @escaping @Sendable (State) -> Value,
     _ effect: @escaping @Sendable (Value) async -> Event
   ) {
-    feedback = .lane(.conflated, items: Feedback.changes(of: projection), effect: EffectRun.async(effect))
+    feedback = .lane(.conflated, inputs: Feedback.changes(of: projection), effect: EffectRun.async(effect))
   }
 
   public init(
     of projection: @escaping @Sendable (State) -> Value?,
     _ effect: @escaping @Sendable (Value) async -> Event
   ) {
-    feedback = .lane(.conflated, items: Feedback.changes(ofOptional: projection), effect: EffectRun.async(effect))
+    feedback = .lane(.conflated, inputs: Feedback.changes(ofOptional: projection), effect: EffectRun.async(effect))
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {

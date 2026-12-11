@@ -107,7 +107,7 @@ private func machine(_ policy: LanePolicy, world: World) -> Machine<ModelState, 
       }
     }
     LaneMachine<ModelState, ModelEvent>(
-      feedback: .lane(policy, items: Feedback.changes(ofOptional: { $0.request })) { item, emit in
+      feedback: .lane(policy, inputs: Feedback.changes(ofOptional: { $0.request })) { item, emit in
         await world.run(item) { emit(.output(run: item.id, value: $0)) }
       }
     )
@@ -119,7 +119,7 @@ private func machine(_ policy: LanePolicy, world: World) -> Machine<ModelState, 
         }
       }
       LaneMachine<ChildState, ChildEvent>(
-        feedback: .lane(policy, items: Feedback.changes(ofOptional: { $0.request })) { item, emit in
+        feedback: .lane(policy, inputs: Feedback.changes(ofOptional: { $0.request })) { item, emit in
           await world.run(item) { emit(.output(run: item.id, value: $0)) }
         }
       )
