@@ -16,8 +16,15 @@ enum LanePolicy {
 /// events of the run from that moment, and then cancels the task before it returns.
 private final class Run: Sendable {
   let token: Token
-  /// The task while it runs. A run that ended holds no task, so a lane can keep the run.
-  private let task = Mutex<Task<Void, Never>?>(nil)
+  private enum Handle {
+    /// `start` did not store the task yet.
+    case pending
+    case running(Task<Void, Never>)
+    /// The task ended. A run that ended holds no task, so a lane can keep the run.
+    case ended
+  }
+
+  private let handle = Mutex(Handle.pending)
 
   init(token: Token) {
     self.token = token
@@ -26,22 +33,30 @@ private final class Run: Sendable {
   /// The task is unstructured, so the run can be cancelled alone and nothing waits for it. It
   /// runs on `executor`, and so does every child task that `work` starts (SE-0417).
   ///
-  /// The lock is held while the task is made. A task that ends at once on another thread then
-  /// clears the handle after it is stored, not before.
+  /// The task is made outside the lock: an executor can run it inside `enqueue`, and the task
+  /// takes the lock when it ends. A task that ends before `start` stores it leaves `.ended`, so
+  /// `start` stores no stale handle.
   func start(on executor: (any TaskExecutor)?, _ work: @escaping @Sendable () async -> Void) {
-    task.withLock { task in
-      task = Task(executorPreference: executor) {
-        await work()
-        self.task.withLock { $0 = nil }
-      }
+    let task = Task(executorPreference: executor) {
+      await work()
+      self.handle.withLock { $0 = .ended }
     }
+    handle.withLock { handle in
+      if case .pending = handle { handle = .running(task) }
+    }
+    // A `cancel()` that ran before the task was stored closed the token first, so it shows here.
+    if token.isClosed { task.cancel() }
   }
 
   /// The task is cancelled outside the lock, because `cancel()` runs the cancellation handlers
   /// of the effect before it returns.
   func cancel() {
     token.close()
-    task.withLock { $0 }?.cancel()
+    let task = handle.withLock { handle -> Task<Void, Never>? in
+      if case let .running(task) = handle { return task }
+      return nil
+    }
+    task?.cancel()
   }
 }
 
