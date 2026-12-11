@@ -68,6 +68,27 @@ struct StoreBindingTests {
     #expect(binding.wrappedValue.name == "new")
   }
 
+  /// The update from another thread runs outside the drain. The observer of the value sends in
+  /// the middle of that update: the newer state must not be overwritten by the older one.
+  @Test
+  func aSendFromAnObserverOfTheValueDuringALateUpdateKeepsTheNewestState() async {
+    let store = Store(initial: Form(), machine: form)
+    let binding = StoreBinding(store)
+    withObservationTracking {
+      _ = binding.wrappedValue
+    } onChange: {
+      store.send(event: .setAge(2))
+    }
+
+    sendFromABackgroundThread(.setName("a"), to: store)
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+
+    #expect(store.state == Form(name: "a", age: 2))
+    #expect(binding.wrappedValue == store.state)
+  }
+
   @Test
   func aDuplicateStateDoesNotNotifyTheView() {
     let store = Store(initial: Form(), machine: form)

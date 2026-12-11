@@ -109,6 +109,8 @@ private final class StoreBindingSubscription<State: Sendable> {
   private(set) var state: State
   @ObservationIgnored
   private var observation: StoreObservation?
+  @ObservationIgnored
+  private var isApplying = false
 
   init<Event>(
     store: Store<State, Event>,
@@ -119,12 +121,15 @@ private final class StoreBindingSubscription<State: Sendable> {
     // nothing here, so it cannot put an older state over a newer one.
     let pending = Protected<State?>(nil)
     let apply: @MainActor @Sendable (StoreBindingSubscription?) -> Void = { subscription in
-      let newest = pending.withLock { pending in
-        defer { pending = nil }
-        return pending
+      // A set of `state` calls the observers of the value, and one of them can send. That send
+      // reaches `apply` again. It only leaves its state in `pending`: the loop below takes it,
+      // so the older state that is being set cannot overwrite it.
+      guard let subscription, !subscription.isApplying else { return }
+      subscription.isApplying = true
+      defer { subscription.isApplying = false }
+      while let newest = pending.withLock({ $0.take() }) {
+        if !isDuplicate(subscription.state, newest) { subscription.state = newest }
       }
-      guard let subscription, let newest, !isDuplicate(subscription.state, newest) else { return }
-      subscription.state = newest
     }
     observation = store.observe { [weak self] state in
       pending.withLock { $0 = state }
