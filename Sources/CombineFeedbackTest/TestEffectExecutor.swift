@@ -32,14 +32,30 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
     case seeded(UInt64)
   }
 
+  /// Which of the ready jobs runs next.
+  private enum Picker {
+    case fifo
+    case seeded(SplitMix64)
+
+    /// The index of the job to run, below `count`.
+    mutating func index(below count: Int) -> Int {
+      switch self {
+      case .fifo:
+        return 0
+      case var .seeded(generator):
+        defer { self = .seeded(generator) }
+        return generator.next(below: count)
+      }
+    }
+  }
+
   private struct Queue {
     var jobs: [UnownedJob] = []
-    /// `nil` for `fifo`.
-    var random: SplitMix64?
+    var picker: Picker
 
     mutating func next() -> UnownedJob? {
       guard !jobs.isEmpty else { return nil }
-      return jobs.remove(at: random?.next(below: jobs.count) ?? 0)
+      return jobs.remove(at: picker.index(below: jobs.count))
     }
   }
 
@@ -47,8 +63,8 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
 
   public init(order: Order = .fifo) {
     switch order {
-    case .fifo: queue = Mutex(Queue())
-    case let .seeded(seed): queue = Mutex(Queue(random: SplitMix64(state: seed)))
+    case .fifo: queue = Mutex(Queue(picker: .fifo))
+    case let .seeded(seed): queue = Mutex(Queue(picker: .seeded(SplitMix64(state: seed))))
     }
   }
 
