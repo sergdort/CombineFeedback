@@ -54,6 +54,9 @@ await store.runCurrent()        // run every ready effect until each one waits
 store.state                     // the current state
 store.effects                   // the TestEffectExecutor that runs the effects
 store.store                     // the production Store, for example to scope it
+
+TestEffectExecutor()                     // runs the ready effects in the order they became ready
+TestEffectExecutor(order: .seeded(42))   // runs them in a random order that repeats for the seed
 ```
 
 - **Effects run only in `runCurrent()`.** A `TestStore` owns a `TestEffectExecutor`, a
@@ -69,6 +72,33 @@ store.store                     // the production Store, for example to scope it
   Call `runCurrent()` after each one to run it.
 - **`runCurrent()` is pure.** It never gives the main actor a turn and never waits for
   other executors.
+- **A cancel is synchronous.** When an event replaces an effect, removes a child, or the
+  test releases the store, the effect's task is cancelled and its cancellation handlers
+  have run when `send` returns. The cancelled effect itself runs to its end in the next
+  `runCurrent()`.
+- **A released `TestStore` leaves nothing behind.** When the test releases the test store,
+  it runs the cancelled effects to their end. A test that uses a `TestEffectExecutor` with
+  a plain `Store` calls `runCurrent()` once more after it releases the store.
+
+## Job order
+
+`runCurrent()` runs the ready jobs first in, first out. This shows one order only. Two
+effects that are ready at the same time run in the other order on a real executor.
+
+Most tests need only the default. A test of a rule that must hold in every order can run
+many seeds:
+
+```swift
+for seed in 0 ..< 1000 {
+  let store = TestStore(
+    initial: Search.State(),
+    machine: Search(fetch: fetch),
+    effects: TestEffectExecutor(order: .seeded(UInt64(seed)))
+  )
+  // ... send, runCurrent, then check a rule that holds in every order.
+  // Put the seed in the failure message: the same seed gives the same order.
+}
+```
 
 ## What `TestStore` does not support
 

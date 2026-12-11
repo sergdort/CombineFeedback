@@ -1,5 +1,9 @@
 /// Runs a state machine: it holds the state, reduces events, and runs the effects.
 ///
+/// The loop ends when the last store over it goes away: it cancels every effect and reduces no
+/// later event. When another thread reduces at that moment, that thread finishes the event it
+/// works on, then cancels the effects.
+///
 /// A store is safe to use from any thread. `State` and `Event` are `Sendable`, and every closure
 /// that the loop keeps is `@Sendable`, because the loop reduces on the thread that sends and runs
 /// effects on the effect executor.
@@ -60,9 +64,19 @@ open class Store<State: Sendable, Event: Sendable>: @unchecked Sendable {
 
   /// Reduces `event` before it returns, on the calling thread.
   ///
-  /// Two cases queue the event instead: a send from inside the loop (a reducer, a synchronous
-  /// effect, or a listener), and a send while another thread reduces. The loop reduces a queued
-  /// event in order, after the event it works on.
+  /// Two cases queue the event instead:
+  ///
+  /// - A send from inside the loop (a reducer, a synchronous effect, or a listener). The loop
+  ///   reduces the event after the event it works on, before the outer `send` returns.
+  /// - A send while another thread reduces. `send` returns at once and the other thread reduces
+  ///   the event, so the event is not reduced yet when `send` returns.
+  ///
+  /// The loop reduces queued events in the order they were queued.
+  ///
+  /// The thread that reduces also reduces the events that other threads queue while it runs,
+  /// with no limit. So an effect that emits events very fast can keep a sender, for example the
+  /// main thread, inside `send`. An effect that emits at a high rate should throttle, conflate,
+  /// or buffer its output before it emits.
   open func send(event: Event) {
     box.send(event)
   }

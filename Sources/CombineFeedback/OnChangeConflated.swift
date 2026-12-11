@@ -9,7 +9,9 @@
 ///   runs. The waiting value starts when the running effect ends.
 /// - With an optional projection, `nil` clears the waiting value and leaves the running effect
 ///   alone.
-/// - When the store ends, the running effect is cancelled and the waiting value is dropped.
+/// - When the store ends, or the `IfLet` or `Scope` child that holds the feedback goes away, the
+///   loop cancels the running effect and drops its output and the waiting value. The cancel is
+///   synchronous: it happens inside the loop, before that `send` returns.
 ///
 /// ``OnChange`` is latest-wins: a new value cancels the running effect. Pick the type by the run
 /// policy the effect needs.

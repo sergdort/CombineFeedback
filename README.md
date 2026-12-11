@@ -81,7 +81,16 @@ A `Store` runs a machine. It holds the state, reduces events, and runs the effec
 | `states` | An `AsyncSequence` of the current state, then new states. Newest wins. |
 | `scope(getValue:event:)` | A store over a part of the state, on the same loop. |
 
-`send(event:)` queues the event in two cases: a send from inside the loop (a reducer, a synchronous effect, or a listener), and a send while another thread reduces. The loop reduces a queued event in order, after the event it works on.
+`send(event:)` queues the event in two cases:
+
+- A send from inside the loop (a reducer, a synchronous effect, or a listener). The loop reduces the event after the event it works on, before the outer `send` returns.
+- A send while another thread reduces. `send` returns at once, and the other thread reduces the event. The event is not reduced yet when `send` returns.
+
+The loop reduces queued events in the order they were queued.
+
+The thread that reduces also reduces the events that other threads queue while it runs, with no limit. So an effect that emits events very fast can keep a sender, for example the main thread, inside `send`. An effect that emits at a high rate should throttle, conflate, or buffer its output before it emits.
+
+When the last store over the loop goes away, the loop cancels every effect and reduces no later event. One exception: when another thread reduces at that moment, that thread finishes the event it works on, then cancels the effects.
 
 `observe` is synchronous and skips no state. The listener runs inside the loop, on the thread that reduces, before the effects see the state. Keep the returned `StoreObservation`: the listener is called until the observation is cancelled or deallocated.
 
@@ -161,7 +170,7 @@ struct MoviesView: View {
 ```
 When we send `.fetchNext` event, it goes to `Reducer`, where we put our system into `.loading` state. That state can derive a request, and `OnChange` observes that request, including the initial state, skips repeated values, and cancels in-flight work when the request changes or becomes `nil`.
 
-`OnChange` and `OnEvent` are latest-wins. A new value or matching event cancels the running effect, drops its output, and starts the new effect at once. The lane never waits for the old effect to end. Swift task cancellation is cooperative, so an async effect that ignores cancellation can still run beside the new one. Its output never reaches the reducer. When two effects must not use one resource at the same time, serialize them at the resource owner (for example, an actor that owns the engine). Two named lanes cover the other common policies. `OnChangeConflated` runs one effect at a time, never cancels it, and runs only the newest value that arrived meanwhile; use it for work a cancel cannot undo, such as a write. `OnEventMerged` runs the effect of every matching event at once and cancels none; use it for independent commands, such as deletes. Its `where:` form takes a predicate over the state after the reduction and the payload, so a command that the reducer rejected starts no effect.
+`OnChange` and `OnEvent` are latest-wins. A new value or matching event cancels the task of the running effect before `send` returns, drops its output, and starts the new effect. The lane never waits for the old effect to end. Swift task cancellation is cooperative, so an async effect that ignores cancellation can still run beside the new one. Its output never reaches the reducer. When two effects must not use one resource at the same time, serialize them at the resource owner (for example, an actor that owns the engine). Two named lanes cover the other common policies. `OnChangeConflated` runs one effect at a time, never cancels it, and runs only the newest value that arrived meanwhile; use it for work a cancel cannot undo, such as a write. `OnEventMerged` runs the effect of every matching event at once and cancels none; use it for independent commands, such as deletes. Its `where:` form takes a predicate over the state after the reduction and the payload, so a command that the reducer rejected starts no effect.
 
 ```swift
 struct Movies: StateMachine {
@@ -242,7 +251,18 @@ Rules that hold for every async form:
 - A run that is replaced or cancelled before it starts never calls its closure and never builds its sequence.
 - The loop drops the events of a replaced or cancelled run: the queued ones and the ones it sends later.
 - An effect that ignores cancellation never delays a newer run, and never delays the end of the store.
-- Every task is a structured child of one root task per store, so every effect keeps the store's effect executor (see [Testing](#testing)).
+- Each run is one task that the lane starts and keeps. The lane cancels the task inside the loop: when a new value replaces the run, when the state of an `IfLet` or `Scope` child goes away, and when the store goes away. The cancellation handlers of the effect run before that `send` returns.
+- Every run starts with the store's effect executor as its task executor preference, so the effect and its structured child tasks stay on that executor (see [Testing](#testing)).
+
+##### Why lanes don't use swift-async-algorithms
+
+The lanes do the work of `flatMapLatest` (`OnChange`, `OnEvent`), `merge` (`OnEventMerged`), and a conflating buffer (`OnChangeConflated`). They do not use the operators of [swift-async-algorithms](https://github.com/apple/swift-async-algorithms), for three reasons:
+
+- **The operators leave the effect executor.** `merge`, `flatMapLatest`, `debounce`, `combineLatest`, `zip`, and `buffer` each start an unstructured `Task`. An unstructured task does not inherit the task executor preference, so its work runs on the global executor, and `runCurrent()` cannot reach it. The maintainers confirm that the standard library has no API to read the preferred executor ([issue 341](https://github.com/apple/swift-async-algorithms/issues/341), open).
+- **`flatMapLatest` leaves tasks running.** In several cancel and failure paths it does not cancel its inner and outer tasks ([issue 461](https://github.com/apple/swift-async-algorithms/issues/461), open).
+- **The loop must make the replace decision.** The loop drops the events of a replaced run only when the cancel happens inside the loop, between two reductions. An operator decides in its own task, some time after the event that caused the replace.
+
+Operators that start no task are safe inside an effect: `chain`, `removeDuplicates`, `throttle`, `adjacentPairs`, and `.async`. For `debounce`, sleep on an injected clock inside an `OnChange` effect: the next value cancels the sleep.
 
 Effect closures are `@Sendable`. A closure that you write in a `@MainActor` context does not inherit the main actor: it runs on the effect executor. Mark the closure when it needs the main actor:
 
@@ -411,6 +431,13 @@ support a `@MainActor` effect, an actor with its own executor, an unstructured
 `Task {}`, a callback on a real queue, or real I/O: `runCurrent()` does not wait
 for that work, and there is no other way to wait. Keep the contracts of the
 machine nonisolated and pass fakes that answer on the calling thread.
+
+`runCurrent()` runs the ready steps in the order they became ready. This is one
+order of many: on a real executor, two effects that are ready at the same time
+can run in either order. Most tests need only this default. To check a rule that
+must hold in every order, for example for two effects that race, pass
+`TestEffectExecutor(order: .seeded(seed))` and run many seeds. The library tests
+its own lanes this way.
 
 A plain `Store` takes the executor too: `Store(initial:machine:effects:)`. See
 [`Sources/CombineFeedbackTest/README.md`](Sources/CombineFeedbackTest/README.md)

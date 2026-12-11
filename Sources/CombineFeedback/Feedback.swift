@@ -95,8 +95,13 @@ extension Feedback {
 /// Runs an effect for each new value of a projection of the state.
 ///
 /// The lane is latest-wins. A new value cancels the effect of the previous value, drops any output
-/// that effect still makes, and starts the new effect at once. A value replaced before its effect
-/// starts never calls `effect`. This holds for the `async` closure and for the `AsyncSequence`.
+/// that effect still makes, and starts the new effect. A value replaced before its effect starts
+/// never calls `effect`. This holds for the `async` closure and for the `AsyncSequence`.
+///
+/// The cancel is synchronous. The loop cancels the task of the previous effect when it reduces
+/// the event that changes the value, so the cancellation handlers of that effect have run when
+/// that `send` returns. The same holds when an optional `IfLet` or `Scope` child goes away, and
+/// when the store goes away.
 ///
 /// The lane never waits for the cancelled effect to end. An effect that ignores cancellation (for
 /// example a blocking call) keeps running beside the new one, but its output never reaches the
@@ -165,8 +170,11 @@ public struct OnChange<State: Sendable, Event: Sendable, Value: Equatable & Send
 /// Runs an effect for each event of one case.
 ///
 /// The lane is latest-wins. A new matching event cancels the effect of the previous one, drops any
-/// output that effect still makes, and starts the new effect at once. Events of other cases leave
-/// the running effect alone. An event replaced before its effect starts never calls `effect`.
+/// output that effect still makes, and starts the new effect. Events of other cases leave the
+/// running effect alone. An event replaced before its effect starts never calls `effect`.
+///
+/// The cancel is synchronous, as for ``OnChange``: the loop cancels the task of the previous
+/// effect when it reduces the new event, before that `send` returns.
 ///
 /// The lane never waits for the cancelled effect to end. An effect that ignores cancellation keeps
 /// running beside the new one, but its output never reaches the reducer. Serialize such work at the
