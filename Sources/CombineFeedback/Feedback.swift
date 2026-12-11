@@ -22,7 +22,8 @@ struct FeedbackOutput<Event: Sendable>: Sendable {
 /// A feedback that a loop has started.
 struct RunningFeedback<State: Sendable, Event: Sendable>: Sendable {
   /// The loop calls this inside the drain, in order, with each state and the event that made it.
-  /// The event is `nil` for the state the feedback starts with.
+  /// The event is `nil` when the update has no event of this machine: the start state, or a parent
+  /// event of another case.
   let receive: @Sendable (State, Event?) -> Void
   let cancel: @Sendable () -> Void
 }
