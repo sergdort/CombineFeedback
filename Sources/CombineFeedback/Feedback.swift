@@ -119,7 +119,7 @@ public struct OnChange<State: Sendable, Event: Sendable, Value: Equatable & Send
     of projection: @escaping @Sendable (State) -> Value,
     _ effect: @escaping @Sendable (Value) -> Event
   ) {
-    feedback = .inline(inputs: Feedback.changes(of: projection), effect: effect)
+    feedback = .inline(changes: Feedback.changes(of: projection), effect: effect)
   }
 
   /// Makes the event inside the drain, with no effect task.
@@ -127,21 +127,21 @@ public struct OnChange<State: Sendable, Event: Sendable, Value: Equatable & Send
     of projection: @escaping @Sendable (State) -> Value?,
     _ effect: @escaping @Sendable (Value) -> Event
   ) {
-    feedback = .inline(inputs: Feedback.changes(ofOptional: projection), effect: effect)
+    feedback = .inline(changes: Feedback.changes(ofOptional: projection), effect: effect)
   }
 
   public init(
     of projection: @escaping @Sendable (State) -> Value,
     _ effect: @escaping @Sendable (Value) async -> Event
   ) {
-    feedback = .lane(.latest, inputs: Feedback.changes(of: projection), effect: EffectRun.async(effect))
+    feedback = .latest(changes: Feedback.changes(of: projection), effect: EffectRun.async(effect))
   }
 
   public init(
     of projection: @escaping @Sendable (State) -> Value?,
     _ effect: @escaping @Sendable (Value) async -> Event
   ) {
-    feedback = .lane(.latest, inputs: Feedback.changes(ofOptional: projection), effect: EffectRun.async(effect))
+    feedback = .latest(changes: Feedback.changes(ofOptional: projection), effect: EffectRun.async(effect))
   }
 
   /// `effect` builds the sequence inside the effect's task, so a value replaced before its task
@@ -150,7 +150,7 @@ public struct OnChange<State: Sendable, Event: Sendable, Value: Equatable & Send
     of projection: @escaping @Sendable (State) -> Value,
     _ effect: @escaping @Sendable (Value) -> S
   ) where S.Element == Event, S.Failure == Never {
-    feedback = .lane(.latest, inputs: Feedback.changes(of: projection), effect: EffectRun.sequence(effect))
+    feedback = .latest(changes: Feedback.changes(of: projection), effect: EffectRun.sequence(effect))
   }
 
   /// `effect` builds the sequence inside the effect's task, so a value replaced before its task
@@ -159,7 +159,7 @@ public struct OnChange<State: Sendable, Event: Sendable, Value: Equatable & Send
     of projection: @escaping @Sendable (State) -> Value?,
     _ effect: @escaping @Sendable (Value) -> S
   ) where S.Element == Event, S.Failure == Never {
-    feedback = .lane(.latest, inputs: Feedback.changes(ofOptional: projection), effect: EffectRun.sequence(effect))
+    feedback = .latest(changes: Feedback.changes(ofOptional: projection), effect: EffectRun.sequence(effect))
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {
@@ -205,7 +205,7 @@ public struct OnEvent<State: Sendable, Event: CasePathable & Sendable, Payload: 
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping @Sendable (Payload) async -> Event
   ) {
-    feedback = .lane(.latest, inputs: Feedback.events(on: eventCasePath), effect: EffectRun.async(effect))
+    feedback = .latest(events: Feedback.events(on: eventCasePath), effect: EffectRun.async(effect))
   }
 
   public init(
@@ -221,7 +221,7 @@ public struct OnEvent<State: Sendable, Event: CasePathable & Sendable, Payload: 
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping @Sendable (Payload) -> S
   ) where S.Element == Event, S.Failure == Never {
-    feedback = .lane(.latest, inputs: Feedback.events(on: eventCasePath), effect: EffectRun.sequence(effect))
+    feedback = .latest(events: Feedback.events(on: eventCasePath), effect: EffectRun.sequence(effect))
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {
@@ -270,9 +270,8 @@ public struct SideEffect<State: Sendable, Event: Sendable>: StateMachine {
   public init(
     _ effect: @escaping @Sendable (State, Event) async -> Void
   ) {
-    feedback = .lane(
-      .merged,
-      inputs: { { state, event in event.map { .some((state, $0)) } } },
+    feedback = .merged(
+      events: { { state, event in event.map { (state, $0) } } },
       effect: { input, _ in await effect(input.0, input.1) }
     )
   }

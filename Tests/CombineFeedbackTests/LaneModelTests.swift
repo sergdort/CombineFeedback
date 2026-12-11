@@ -33,6 +33,13 @@ import Testing
   }
 }
 
+/// The three lane policies that the model covers.
+private enum LanePolicy {
+  case latest
+  case merged
+  case conflated
+}
+
 /// Returns what differs between the store and the model in the scenario of `seed`.
 private func failure(of policy: LanePolicy, seed: UInt64) -> String? {
   weak var executor: TestEffectExecutor?
@@ -107,7 +114,7 @@ private func machine(_ policy: LanePolicy, world: World) -> Machine<ModelState, 
       }
     }
     LaneMachine<ModelState, ModelEvent>(
-      feedback: .lane(policy, inputs: Feedback.changes(ofOptional: { $0.request })) { item, emit in
+      feedback: lane(policy, request: { $0.request }) { item, emit in
         await world.run(item) { emit(.output(run: item.id, value: $0)) }
       }
     )
@@ -119,11 +126,35 @@ private func machine(_ policy: LanePolicy, world: World) -> Machine<ModelState, 
         }
       }
       LaneMachine<ChildState, ChildEvent>(
-        feedback: .lane(policy, inputs: Feedback.changes(ofOptional: { $0.request })) { item, emit in
+        feedback: lane(policy, request: { $0.request }) { item, emit in
           await world.run(item) { emit(.output(run: item.id, value: $0)) }
         }
       )
     }
+  }
+}
+
+/// A lane of `policy` that follows `request`. The merged lane takes no changes, so it takes each
+/// new non-nil request as an input: the same inputs that the old lane took from `changes(ofOptional:)`.
+private func lane<State: Sendable, Event: Sendable>(
+  _ policy: LanePolicy,
+  request: @escaping @Sendable (State) -> Item?,
+  effect: @escaping @Sendable (Item, @Sendable (Event) -> Void) async -> Void
+) -> Feedback<State, Event> {
+  let changes = Feedback<State, Event>.changes(ofOptional: request)
+  switch policy {
+  case .latest:
+    return .latest(changes: changes, effect: effect)
+  case .conflated:
+    return .conflated(changes: changes, effect: effect)
+  case .merged:
+    return .merged(
+      events: {
+        let next = changes()
+        return { state, event in next(state, event)?.optional }
+      },
+      effect: effect
+    )
   }
 }
 

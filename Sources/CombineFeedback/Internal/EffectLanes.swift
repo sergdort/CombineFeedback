@@ -1,13 +1,18 @@
 import CasePaths
 import Synchronization
 
-enum LanePolicy {
-  /// A new input cancels the running effect and starts at once. `nil` only cancels.
-  case latest
-  /// Every input starts its own effect.
-  case merged
-  /// One effect at a time. Only the newest waiting input runs. `nil` clears the waiting input.
-  case conflated
+/// What an update does to the input of a lane that follows a projection of the state.
+enum Change<Value: Sendable>: Sendable {
+  /// The projection has a new value.
+  case value(Value)
+  /// An optional projection went to `nil`.
+  case cleared
+
+  /// The new value, or `nil` for `cleared`.
+  var optional: Value? {
+    if case let .value(value) = self { return value }
+    return nil
+  }
 }
 
 /// One task of a lane, with the token of the events it sends.
@@ -105,13 +110,15 @@ private struct LaneCore<Input: Sendable, Event: Sendable>: Sendable {
 /// that is cancelled before its task runs never calls its effect. A lane never waits for a
 /// task to end, so an effect that ignores cancellation delays neither a newer run nor the end
 /// of the store.
-private protocol EffectLane<Input>: Sendable {
-  associatedtype Input: Sendable
-  func receive(_ input: Input?)
+private protocol EffectLane<Update>: Sendable {
+  /// What the lane takes from one update: a ``Change`` for a lane that follows a projection, or
+  /// the input itself for a lane that every input starts a run in.
+  associatedtype Update: Sendable
+  func receive(_ update: Update)
   func cancel()
 }
 
-/// A new input cancels the run and starts a new one. `nil` only cancels.
+/// A new value cancels the run and starts a new one. `cleared` only cancels.
 ///
 /// The lane keeps its ended run. The events of that run can still wait in the queue, and the
 /// next input must close its token to drop them.
@@ -123,9 +130,9 @@ private final class LatestLane<Input: Sendable, Event: Sendable>: EffectLane {
     core = LaneCore(output: output, effect: effect)
   }
 
-  func receive(_ input: Input?) {
+  func receive(_ change: Change<Input>) {
     current.withLock { $0.take() }?.cancel()
-    guard let input else { return }
+    guard case let .value(input) = change else { return }
     let run = core.makeRun()
     current.withLock { $0 = run }
     core.start(run) { [core] in await core.perform(input, in: run) }
@@ -137,7 +144,7 @@ private final class LatestLane<Input: Sendable, Event: Sendable>: EffectLane {
   }
 }
 
-/// Every input starts its own run. A run leaves the lane when it ends. `nil` does nothing.
+/// Every input starts its own run. A run leaves the lane when it ends.
 private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
   private let core: LaneCore<Input, Event>
   /// The runs in the order they started.
@@ -147,8 +154,7 @@ private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
     core = LaneCore(output: output, effect: effect)
   }
 
-  func receive(_ input: Input?) {
-    guard let input else { return }
+  func receive(_ input: Input) {
     let run = core.makeRun()
     runs.withLock { $0.append(run) }
     core.start(run) { [self] in
@@ -168,7 +174,7 @@ private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
 }
 
 /// One run at a time. An input that arrives while a run goes waits, and the newest waiting input
-/// runs next. While a run goes, `nil` clears the waiting input. An idle lane ignores `nil`.
+/// runs next. While a run goes, `cleared` clears the waiting input. An idle lane ignores `cleared`.
 private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane {
   private struct State {
     var running: Run?
@@ -183,19 +189,19 @@ private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane 
     core = LaneCore(output: output, effect: effect)
   }
 
-  func receive(_ input: Input?) {
+  func receive(_ change: Change<Input>) {
     // An idle lane stays idle until it holds the run, because only the run leaves the lane.
-    let run = state.withLock { state -> Run? in
+    let started = state.withLock { state -> (run: Run, input: Input)? in
       if state.running != nil {
-        state.waiting = input
+        state.waiting = change.optional
         return nil
       }
-      guard input != nil else { return nil }
+      guard case let .value(input) = change else { return nil }
       let run = core.makeRun()
       state.running = run
-      return run
+      return (run, input)
     }
-    if let run, let input { start(run, input) }
+    if let started { start(started.run, started.input) }
   }
 
   func cancel() {
@@ -261,35 +267,40 @@ enum EffectRun {
   }
 }
 
-/// Makes the function that takes the input of a lane from each update. It returns `nil` when the
-/// update has no input, and `.some(nil)` when an optional projection went to `nil`. Each start of
-/// a feedback makes its own function, so a feedback that starts again sees its first value as new.
-typealias LaneInputs<State, Event, Input> = @Sendable () -> @Sendable (State, Event?) -> Input??
+/// Makes the function that takes the input of a feedback from each update. It returns `nil` when the
+/// update gives nothing. Each start of a feedback makes its own function, so a feedback that starts
+/// again sees its first value as new.
+typealias InputSource<State, Event, Input> = @Sendable () -> @Sendable (State, Event?) -> Input?
+
+/// An `InputSource` of a projection of the state. It returns `nil` when the projection is the same
+/// as before, and `cleared` when an optional projection went to `nil`.
+typealias ChangeSource<State, Event, Value: Sendable> = InputSource<State, Event, Change<Value>>
 
 extension Feedback {
   static func changes<Value: Equatable & Sendable>(
     of projection: @escaping @Sendable (State) -> Value
-  ) -> LaneInputs<State, Event, Value> {
+  ) -> ChangeSource<State, Event, Value> {
     {
       let next = distinct(projection)
-      return { state, _ in next(state).map(Optional.some) }
+      return { state, _ in next(state).map(Change.value) }
     }
   }
 
   static func changes<Value: Equatable & Sendable>(
     ofOptional projection: @escaping @Sendable (State) -> Value?
-  ) -> LaneInputs<State, Event, Value> {
+  ) -> ChangeSource<State, Event, Value> {
     {
       let next = distinct(projection)
-      return { state, _ in next(state) }
+      return { state, _ in next(state).map { $0.map(Change.value) ?? .cleared } }
     }
   }
 
+  /// The payload of each matching event. It returns `nil` for the start state and for other events.
   static func events<Payload: Sendable>(
     on casePath: CaseKeyPath<Event, Payload>
-  ) -> LaneInputs<State, Event, Payload> where Event: CasePathable {
+  ) -> InputSource<State, Event, Payload> where Event: CasePathable {
     let casePath = AnyCasePath(casePath)
-    return { { _, event in event.flatMap(casePath.extract).map(Optional.some) } }
+    return { { _, event in event.flatMap(casePath.extract) } }
   }
 
   /// The payload of each matching event that `isAccepted` approves. `isAccepted` gets the state
@@ -297,52 +308,77 @@ extension Feedback {
   static func events<Payload: Sendable>(
     on casePath: CaseKeyPath<Event, Payload>,
     where isAccepted: @escaping @Sendable (State, Payload) -> Bool
-  ) -> LaneInputs<State, Event, Payload> where Event: CasePathable {
+  ) -> InputSource<State, Event, Payload> where Event: CasePathable {
     let casePath = AnyCasePath(casePath)
     return {
       { state, event in
         guard let payload = event.flatMap(casePath.extract), isAccepted(state, payload) else { return nil }
-        return .some(payload)
+        return payload
       }
     }
   }
 
-  /// Runs `effect` for the inputs of each update under `policy`, on the store's effect executor.
-  static func lane<Input: Sendable>(
-    _ policy: LanePolicy,
-    inputs: @escaping LaneInputs<State, Event, Input>,
-    effect: @escaping @Sendable (Input, @Sendable (Event) -> Void) async -> Void
+  /// A new value cancels the running effect and starts at once. `cleared` only cancels.
+  static func latest<Value: Sendable>(
+    changes: @escaping ChangeSource<State, Event, Value>,
+    effect: @escaping @Sendable (Value, @Sendable (Event) -> Void) async -> Void
   ) -> Feedback {
-    switch policy {
-    case .latest:
-      running(inputs) { LatestLane(output: $0, effect: effect) }
-    case .merged:
-      running(inputs) { MergedLane(output: $0, effect: effect) }
-    case .conflated:
-      running(inputs) { ConflatedLane(output: $0, effect: effect) }
-    }
+    running(changes) { LatestLane(output: $0, effect: effect) }
   }
 
-  /// Makes a lane for each start of the feedback and gives it the inputs of each update.
-  private static func running<Input: Sendable, Lane: EffectLane<Input>>(
-    _ inputs: @escaping LaneInputs<State, Event, Input>,
+  /// Each event cancels the running effect and starts at once.
+  static func latest<Payload: Sendable>(
+    events: @escaping InputSource<State, Event, Payload>,
+    effect: @escaping @Sendable (Payload, @Sendable (Event) -> Void) async -> Void
+  ) -> Feedback {
+    latest(changes: asChanges(events), effect: effect)
+  }
+
+  /// One effect at a time. Only the newest waiting value runs. `cleared` clears the waiting value.
+  static func conflated<Value: Sendable>(
+    changes: @escaping ChangeSource<State, Event, Value>,
+    effect: @escaping @Sendable (Value, @Sendable (Event) -> Void) async -> Void
+  ) -> Feedback {
+    running(changes) { ConflatedLane(output: $0, effect: effect) }
+  }
+
+  /// Every event starts its own effect.
+  static func merged<Input: Sendable>(
+    events: @escaping InputSource<State, Event, Input>,
+    effect: @escaping @Sendable (Input, @Sendable (Event) -> Void) async -> Void
+  ) -> Feedback {
+    running(events) { MergedLane(output: $0, effect: effect) }
+  }
+
+  /// Makes a lane for each start of the feedback and gives it what each update gives.
+  private static func running<Update: Sendable, Lane: EffectLane<Update>>(
+    _ source: @escaping InputSource<State, Event, Update>,
     makeLane: @escaping @Sendable (FeedbackOutput<Event>) -> Lane
   ) -> Feedback {
     Feedback { output in
       let lane = makeLane(output)
-      let next = inputs()
+      let next = source()
       return RunningFeedback(
         receive: { state, event in
-          if let input = next(state, event) { lane.receive(input) }
+          if let update = next(state, event) { lane.receive(update) }
         },
         cancel: lane.cancel
       )
     }
   }
 
+  private static func asChanges<Payload: Sendable>(
+    _ events: @escaping InputSource<State, Event, Payload>
+  ) -> ChangeSource<State, Event, Payload> {
+    {
+      let next = events()
+      return { state, event in next(state, event).map(Change.value) }
+    }
+  }
+
   /// Runs `effect` inline in the drain and sends its event at once. It starts no task.
   static func inline<Input: Sendable>(
-    inputs: @escaping LaneInputs<State, Event, Input>,
+    inputs: @escaping InputSource<State, Event, Input>,
     effect: @escaping @Sendable (Input) -> Event
   ) -> Feedback {
     Feedback { output in
@@ -350,11 +386,25 @@ extension Feedback {
       let next = inputs()
       return RunningFeedback(
         receive: { state, event in
-          if case let input?? = next(state, event) { output.send(effect(input), token) }
+          if let input = next(state, event) { output.send(effect(input), token) }
         },
         cancel: token.close
       )
     }
+  }
+
+  /// The same as `inline(inputs:)` for a projection. `cleared` runs no effect.
+  static func inline<Value: Sendable>(
+    changes: @escaping ChangeSource<State, Event, Value>,
+    effect: @escaping @Sendable (Value) -> Event
+  ) -> Feedback {
+    inline(
+      inputs: {
+        let next = changes()
+        return { state, event in next(state, event)?.optional }
+      },
+      effect: effect
+    )
   }
 }
 

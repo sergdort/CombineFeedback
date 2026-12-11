@@ -22,7 +22,7 @@ public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Pay
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping @Sendable (Payload) async -> Event
   ) {
-    feedback = .lane(.merged, inputs: Feedback.events(on: eventCasePath), effect: EffectRun.async(effect))
+    feedback = .merged(events: Feedback.events(on: eventCasePath), effect: EffectRun.async(effect))
   }
 
   public init(
@@ -43,9 +43,8 @@ public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Pay
     where isAccepted: @escaping @Sendable (State, Payload) -> Bool,
     _ effect: @escaping @Sendable (Payload) async -> Event
   ) {
-    feedback = .lane(
-      .merged,
-      inputs: Feedback.events(on: eventCasePath, where: isAccepted),
+    feedback = .merged(
+      events: Feedback.events(on: eventCasePath, where: isAccepted),
       effect: EffectRun.async(effect)
     )
   }
