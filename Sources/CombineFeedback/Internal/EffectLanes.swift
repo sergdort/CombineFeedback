@@ -116,8 +116,13 @@ private final class Lane<Item: Sendable, Event: Sendable>: Sendable {
   }
 
   private func cancelRuns() {
+    // A cancelled lane drops its waiting item, so a run that ignores cancellation does not
+    // keep it until the run ends.
     let runs = state.withLock { state in
-      defer { state.runs = [] }
+      defer {
+        state.runs = []
+        state.waiting = nil
+      }
       return state.runs
     }
     for run in runs { run.cancel() }
