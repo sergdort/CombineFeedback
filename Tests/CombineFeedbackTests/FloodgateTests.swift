@@ -90,6 +90,9 @@ import Testing
   /// Threads send while another thread ends the loop. The command that a thread reduces at
   /// the moment of the end can finish, so at most one reduction ends after `end()` returned.
   /// After that the loop reduces nothing.
+  ///
+  /// The senders stop only when they see the end, so the end always comes in the middle of the
+  /// sends, however the threads are scheduled.
   @Test func theEndOfTheLoopStopsTheReductionsOfThreadsThatStillSend() {
     for round in 1 ... 200 {
       let hasEnded = Atomic(false)
@@ -108,29 +111,38 @@ import Testing
         executor: nil
       )
 
-      DispatchQueue.concurrentPerform(iterations: 4) { thread in
+      // Real threads, not `concurrentPerform`: the thread that ends the loop spins until the
+      // senders make progress, so the senders must run beside it.
+      onThreads(4) { thread in
         guard thread == 0 else {
-          for _ in 0 ..< 500 { gate.send(1) }
+          while !hasEnded.load(ordering: .sequentiallyConsistent) { gate.send(1) }
+          for _ in 0 ..< 100 { gate.send(1) }
           return
         }
-        // The loop ends in the middle of the sends, not before the first and not after the last.
         while reductions.load(ordering: .sequentiallyConsistent) < 100 {}
         gate.end()
         hasEnded.store(true, ordering: .sequentiallyConsistent)
       }
 
-      let total = gate.state
-      gate.send(1)
-      guard lateReductions.load(ordering: .sequentiallyConsistent) <= 1, total < 1500, gate.state == total else {
-        Issue.record(
-          """
-          round \(round): \(lateReductions.load(ordering: .sequentiallyConsistent)) reductions ended after the end, \
-          \(total) of 1500 events were reduced, and the state is \(gate.state) after one more send
-          """
-        )
+      let late = lateReductions.load(ordering: .sequentiallyConsistent)
+      guard late <= 1 else {
+        Issue.record("round \(round): \(late) reductions ended after the end of the loop")
         return
       }
     }
+  }
+
+  /// Runs `work` on `count` new threads and returns when all of them have ended.
+  private func onThreads(_ count: Int, _ work: @escaping @Sendable (Int) -> Void) {
+    let ended = DispatchGroup()
+    for index in 0 ..< count {
+      ended.enter()
+      Thread.detachNewThread {
+        work(index)
+        ended.leave()
+      }
+    }
+    ended.wait()
   }
 
   private func countingGate() -> Floodgate<Int, Int> {
