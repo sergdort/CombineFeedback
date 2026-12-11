@@ -263,9 +263,9 @@ public struct SideEffect<State: Sendable, Event: Sendable>: StateMachine {
 
   /// Runs an async effect for each event, with the post-reduction state.
   ///
-  /// Each event starts one child task of the store's effect root when the event is drained.
+  /// Each event starts its own task on the store's effect executor when the event is drained.
   /// Invocations run concurrently, in no guaranteed order. Store teardown cancels running
-  /// invocations cooperatively. Do not use this initializer for work that must finish after the
+  /// invocations cooperatively, before the teardown returns. Do not use this initializer for work that must finish after the
   /// Store goes away: start that work from the synchronous initializer instead.
   public init(
     _ effect: @escaping @Sendable (State, Event) async -> Void
