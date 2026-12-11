@@ -161,6 +161,25 @@ final class TestEffectExecutorTests: XCTestCase {
     _ = task
   }
 
+  func test_the_default_order_runs_the_jobs_in_the_order_they_became_ready() {
+    XCTAssertEqual(orderOfEightTasks(on: TestEffectExecutor()), Array(0 ..< 8))
+    XCTAssertEqual(orderOfEightTasks(on: TestEffectExecutor(order: .fifo)), Array(0 ..< 8))
+  }
+
+  func test_a_seeded_order_runs_every_job_once_and_repeats_for_the_same_seed() {
+    for seed in UInt64(1) ... 20 {
+      let order = orderOfEightTasks(on: TestEffectExecutor(order: .seeded(seed)))
+      XCTAssertEqual(order.sorted(), Array(0 ..< 8), "seed \(seed)")
+      XCTAssertEqual(order, orderOfEightTasks(on: TestEffectExecutor(order: .seeded(seed))), "seed \(seed)")
+    }
+  }
+
+  func test_seeds_give_orders_other_than_fifo() {
+    let orders = Set((UInt64(1) ... 20).map { orderOfEightTasks(on: TestEffectExecutor(order: .seeded($0))) })
+    XCTAssertGreaterThan(orders.count, 10)
+    XCTAssertFalse(orders.contains(Array(0 ..< 8)))
+  }
+
   func test_runCurrent_runs_jobs_that_other_jobs_queue() {
     let executor = TestEffectExecutor()
     let progress = Progress()
@@ -476,4 +495,14 @@ final class TestEffectExecutorTests: XCTestCase {
     await store.runCurrent()
     XCTAssertEqual(progress.value, ["a"])
   }
+}
+
+/// Starts eight tasks on `executor` and returns the order in which `runCurrent()` runs them.
+private func orderOfEightTasks(on executor: TestEffectExecutor) -> [Int] {
+  let order = LockedArray<Int>()
+  for index in 0 ..< 8 {
+    Task(executorPreference: executor) { order.append(index) }
+  }
+  executor.runCurrent()
+  return order.values
 }
