@@ -176,14 +176,14 @@ private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
 /// One run at a time. An input that arrives while a run goes waits, and the newest waiting input
 /// runs next. While a run goes, `cleared` clears the waiting input. An idle lane ignores `cleared`.
 private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane {
-  private struct State {
-    var running: Run?
-    /// The newest input that waits for the running effect to end.
-    var waiting: Input?
+  private enum State {
+    case idle
+    /// `waiting` is the newest input that waits for the running effect to end.
+    case running(Run, waiting: Input?)
   }
 
   private let core: LaneCore<Input, Event>
-  private let state = Mutex(State())
+  private let state = Mutex(State.idle)
 
   init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Input, Event>.Effect) {
     core = LaneCore(output: output, effect: effect)
@@ -192,14 +192,16 @@ private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane 
   func receive(_ change: Change<Input>) {
     // An idle lane stays idle until it holds the run, because only the run leaves the lane.
     let started = state.withLock { state -> (run: Run, input: Input)? in
-      if state.running != nil {
-        state.waiting = change.optional
+      switch state {
+      case let .running(run, _):
+        state = .running(run, waiting: change.optional)
         return nil
+      case .idle:
+        guard case let .value(input) = change else { return nil }
+        let run = core.makeRun()
+        state = .running(run, waiting: nil)
+        return (run, input)
       }
-      guard case let .value(input) = change else { return nil }
-      let run = core.makeRun()
-      state.running = run
-      return (run, input)
     }
     if let started { start(started.run, started.input) }
   }
@@ -208,9 +210,10 @@ private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane 
     core.close()
     // A cancelled lane drops its waiting input, so a run that ignores cancellation does not
     // keep it until the run ends.
-    let run = state.withLock { state in
-      defer { state.waiting = nil }
-      return state.running.take()
+    let run = state.withLock { state -> Run? in
+      defer { state = .idle }
+      if case let .running(run, _) = state { return run }
+      return nil
     }
     run?.cancel()
   }
@@ -228,12 +231,12 @@ private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane 
   /// Returns the waiting input for `run` to execute next. When none waits, the run leaves the
   /// lane. Both happen under one lock, so `receive` sees either a running lane and stores its
   /// input, or an idle lane and starts a run: no input is lost between the two. A run that the lane
-  /// cancelled is no longer `running`, and leaves nothing to clear.
+  /// cancelled is no longer the running one: it takes no input and leaves nothing to clear.
   private func finish(_ run: Run) -> Input? {
     state.withLock { state in
-      if let input = state.waiting.take() { return input }
-      if state.running === run { state.running = nil }
-      return nil
+      guard case let .running(current, waiting) = state, current === run else { return nil }
+      state = waiting == nil ? .idle : .running(run, waiting: nil)
+      return waiting
     }
   }
 }
