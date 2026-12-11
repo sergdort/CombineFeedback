@@ -29,7 +29,10 @@ import CombineFeedback
 @MainActor
 public final class TestStore<State: Sendable, Event: Sendable> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
-  public let store: Store<State, Event>
+  public var store: Store<State, Event> { held! }
+
+  /// `nil` only inside `deinit`, which releases the store before it runs the last tasks.
+  private var held: Store<State, Event>?
 
   /// The executor that runs this store's async effects. Nothing runs until `runCurrent()`.
   public let effects: TestEffectExecutor
@@ -43,7 +46,7 @@ public final class TestStore<State: Sendable, Event: Sendable> {
     effects: TestEffectExecutor = TestEffectExecutor()
   ) where M.State == State, M.Event == Event {
     self.effects = effects
-    self.store = Store(initial: initial, machine: machine, effects: effects)
+    self.held = Store(initial: initial, machine: machine, effects: effects)
   }
 
   /// The current state of the machine.
@@ -62,6 +65,17 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// it never gives the main actor a turn and never waits for other executors (a `@MainActor`
   /// step, an actor with a custom executor, a real queue).
   public func runCurrent() async {
+    effects.runCurrent()
+  }
+
+  /// The release of the store cancels its effects, and a cancel makes a waiting task ready. A
+  /// ready task that never runs keeps the executor and everything the effect holds alive, so
+  /// the test store runs the cancelled tasks to their end.
+  ///
+  /// It does nothing when another object still holds `store`: that store is not released yet.
+  deinit {
+    guard isKnownUniquelyReferenced(&held) else { return }
+    held = nil
     effects.runCurrent()
   }
 }
