@@ -22,9 +22,9 @@ import Synchronization
 public final class TestEffectExecutor: TaskExecutor, Sendable {
   /// The order in which `runCurrent()` runs the ready jobs.
   ///
-  /// A correct machine reaches the same state in every order. `fifo` shows one order only. A
-  /// test of the order itself, for example of a lane or of two effects that race, can run
-  /// many seeds to see the other orders. A failure repeats with its seed.
+  /// `fifo` shows one order only. On a real executor, two jobs that are ready at the same time
+  /// can run in either order. A test of a rule that must hold in every order, for example for
+  /// a lane or for two effects that race, can run many seeds. A failure repeats with its seed.
   public enum Order: Sendable {
     /// The order in which the jobs became ready.
     case fifo
