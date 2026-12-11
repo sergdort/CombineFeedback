@@ -44,7 +44,8 @@ private final class Run: Sendable {
     handle.withLock { handle in
       if case .pending = handle { handle = .running(task) }
     }
-    // A `cancel()` that ran before the task was stored closed the token first, so it shows here.
+    // Defensive: `start` and `cancel()` both run inside the drain today, so no cancel can fall
+    // between making the task and storing it. If one ever does, it closed the token first.
     if token.isClosed { task.cancel() }
   }
 

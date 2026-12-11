@@ -75,8 +75,9 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// It does nothing when another store, for example a scope of `store`, still keeps the loop
   /// alive: that loop is not released yet.
   deinit {
-    weak let loopOwner = held?.loopOwner
+    // A weak capture instead of `weak let`, which needs Swift 6.2 (the tools version is 6.1).
+    let loopIsReleased = { [weak owner = held?.loopOwner] in owner == nil }
     held = nil
-    if loopOwner == nil { effects.runCurrent() }
+    if loopIsReleased() { effects.runCurrent() }
   }
 }
