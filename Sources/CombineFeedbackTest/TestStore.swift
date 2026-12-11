@@ -75,7 +75,7 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// It does nothing when another store, for example a scope of `store`, still keeps the loop
   /// alive: that loop is not released yet.
   deinit {
-    weak var loopOwner = held?.loopOwner
+    weak let loopOwner = held?.loopOwner
     held = nil
     if loopOwner == nil { effects.runCurrent() }
   }
