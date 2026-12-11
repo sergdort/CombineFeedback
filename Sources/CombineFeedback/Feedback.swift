@@ -2,20 +2,20 @@ import CasePaths
 
 /// Where a feedback sends its events and starts its effects.
 struct FeedbackOutput<Event: Sendable>: Sendable {
-  /// Where async effects run: one task per store, on the store's effect executor.
-  let root: EffectRoot
+  /// Where the tasks of async effects run. `nil` is the global concurrent executor.
+  let executor: (any TaskExecutor)?
   /// Sends an event to the loop. The loop drops the event when `token` is closed.
   let send: @Sendable (Event, Token) -> Void
 
-  init(root: EffectRoot, send: @escaping @Sendable (Event, Token) -> Void) {
-    self.root = root
+  init(executor: (any TaskExecutor)?, send: @escaping @Sendable (Event, Token) -> Void) {
+    self.executor = executor
     self.send = send
   }
 
   func map<LocalEvent: Sendable>(
     _ transform: @escaping @Sendable (LocalEvent) -> Event
   ) -> FeedbackOutput<LocalEvent> {
-    FeedbackOutput<LocalEvent>(root: root) { [send] event, token in send(transform(event), token) }
+    FeedbackOutput<LocalEvent>(executor: executor) { [send] event, token in send(transform(event), token) }
   }
 }
 

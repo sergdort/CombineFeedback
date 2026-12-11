@@ -33,7 +33,7 @@ final class RootStoreBox<State: Sendable, Event: Sendable>: StoreBox {
       state: initial,
       reducer: resolved.reducer,
       feedbacks: resolved.feedbacks,
-      effects: EffectRoot(executor: effectExecutor)
+      executor: effectExecutor
     )
   }
 

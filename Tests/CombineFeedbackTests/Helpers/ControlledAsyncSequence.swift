@@ -30,6 +30,12 @@ final class ControlledAsyncSequence<Element: Sendable>: @unchecked Sendable {
     return iteratorCount
   }
 
+  var hasTerminated: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return isTerminated
+  }
+
   func yield(_ element: Element) {
     continuation.yield(element)
   }

@@ -1,4 +1,5 @@
 import CombineFeedback
+import CombineFeedbackTest
 import Foundation
 import XCTest
 
@@ -140,20 +141,23 @@ final class OnStoreStartTests: XCTestCase {
     source.yield(.append("also queued"))
     await source.waitForNextCall(2)
 
+    // The release ends the queue at once: the two queued outputs are dropped. The lanes are
+    // cancelled inside the drain, so the sequence ends after the blocked reduction returns.
     withExtendedLifetime(store) {}
     store = nil
-    await source.waitForTermination()
     blockControl.unblock()
     blockControl.waitUntilFinished()
+    await source.waitForTermination()
 
     XCTAssertEqual(reducedValues.values, ["block"])
   }
 
-  func test_onStoreStart_cancel_after_next_returns_still_terminates_the_sequence() async {
+  func test_onStoreStart_cancel_after_next_returns_still_terminates_the_sequence() {
     // Producers such as AsyncStream learn that an observer is gone only when a
     // cancelled task calls next(). This sequence cancels the observing task
     // after next() returns a value, which is the window where cancellation
     // used to end the loop without telling the producer.
+    let effects = TestEffectExecutor()
     let source = ControlledAsyncSequence<OnStoreStartEvent>()
     let reducedValues = LockedArray<String>()
     let store = Store<OnStoreStartState, OnStoreStartEvent>(
@@ -167,20 +171,18 @@ final class OnStoreStartTests: XCTestCase {
         > {
           CancelsObserverAfterEachValue(base: source.sequence)
         }
-      }
+      },
+      effects: effects
     )
+    effects.runCurrent()
+    XCTAssertFalse(source.hasTerminated)
 
-    await source.waitForIterator()
     source.yield(.append("after cancel"))
+    effects.runCurrent()
 
-    let terminated = expectation(description: "the source sequence terminates")
-    Task {
-      await source.waitForTermination()
-      terminated.fulfill()
-    }
-    await fulfillment(of: [terminated], timeout: 2)
-
-    XCTAssertEqual(reducedValues.values, [])
+    XCTAssertTrue(source.hasTerminated, "the cancelled task called next() again")
+    // The task cancelled itself. The lane did not cancel the run, so its event is not stale.
+    XCTAssertEqual(reducedValues.values, ["after cancel"])
     withExtendedLifetime(store) {}
   }
 }

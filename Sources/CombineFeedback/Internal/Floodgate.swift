@@ -94,20 +94,20 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
   /// A copy of the newest state, so that `state` is readable inside the drain.
   private let current: Mutex<State>
   private let reducer: Reducer<State, Event>
-  private let effects: EffectRoot
+  private let executor: (any TaskExecutor)?
   private let input = Token()
 
   init(
     state: State,
     reducer: Reducer<State, Event>,
     feedbacks: [Feedback<State, Event>],
-    effects: EffectRoot
+    executor: (any TaskExecutor)?
   ) {
     self.queue = Mutex(Queue(commands: [.start(feedbacks)]))
     self.loop = Mutex(Loop(state: state))
     self.current = Mutex(state)
     self.reducer = reducer
-    self.effects = effects
+    self.executor = executor
     drain()
   }
 
@@ -133,9 +133,11 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
   }
 
   /// Ends the loop: drops the queued events, refuses later ones, and cancels every effect.
-  /// It does not wait for a drain on another thread; that drain stops after its current command.
+  ///
+  /// The effects are cancelled inside the drain, like every other decision of a lane. When
+  /// another thread holds the drain, `end()` does not wait for it: that thread finishes its
+  /// current command, which can be the reduction of one event, and then cancels the effects.
   func end() {
-    effects.cancel()
     queue.withLock {
       $0.isEnded = true
       $0.commands.append(.end)
@@ -179,7 +181,7 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
   private func perform(_ command: Command, in loop: inout Loop) {
     switch command {
     case let .start(feedbacks):
-      let output = FeedbackOutput<Event>(root: effects) { [weak self] event, token in
+      let output = FeedbackOutput<Event>(executor: executor) { [weak self] event, token in
         self?.send(event, for: token)
       }
       loop.feedbacks = feedbacks.map { $0.start(output) }

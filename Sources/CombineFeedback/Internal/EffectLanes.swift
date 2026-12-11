@@ -1,40 +1,6 @@
 import CasePaths
 import Synchronization
 
-typealias Job = @Sendable () async -> Void
-
-/// Runs every job of `jobs` as a child task, and cancels them all when `jobs` ends.
-///
-/// Every task below is a child, so it keeps the executor preference of the root (SE-0417).
-private func runChildren(of jobs: AsyncStream<Job>) async {
-  await withDiscardingTaskGroup { group in
-    for await job in jobs { group.addTask(operation: job) }
-    group.cancelAll()
-  }
-}
-
-/// The root of a store's effects: the one task the library starts. It has one child per lane,
-/// and each lane has one child per run. Nothing awaits the task. `cancel()` ends it and every run.
-final class EffectRoot: Sendable {
-  private let lanes: AsyncStream<Job>.Continuation
-  private let task: Task<Void, Never>
-
-  init(executor: (any TaskExecutor)?) {
-    let (stream, continuation) = AsyncStream.makeStream(of: Job.self)
-    lanes = continuation
-    task = Task(executorPreference: executor) { await runChildren(of: stream) }
-  }
-
-  func start(_ lane: @escaping Job) {
-    lanes.yield(lane)
-  }
-
-  func cancel() {
-    lanes.finish()
-    task.cancel()
-  }
-}
-
 enum LanePolicy {
   /// A new item cancels the running effect and starts at once. `nil` only cancels.
   case latest
@@ -44,124 +10,132 @@ enum LanePolicy {
   case conflated
 }
 
+/// One task of a lane, with the token of the events it sends.
+///
+/// The lane keeps the run to cancel it. `cancel()` closes the token first, so the loop drops the
+/// events of the run from that moment, and then cancels the task before it returns.
+private final class Run: Sendable {
+  let token: Token
+  /// The task while it runs. A run that ended holds no task, so a lane can keep the run.
+  private let task = Mutex<Task<Void, Never>?>(nil)
+
+  init(token: Token) {
+    self.token = token
+  }
+
+  /// The task is unstructured, so the run can be cancelled alone and nothing waits for it. It
+  /// runs on `executor`, and so does every child task that `work` starts (SE-0417).
+  ///
+  /// The lock is held while the task is made. A task that ends at once on another thread then
+  /// clears the handle after it is stored, not before.
+  func start(on executor: (any TaskExecutor)?, _ work: @escaping @Sendable () async -> Void) {
+    task.withLock { task in
+      task = Task(executorPreference: executor) {
+        await work()
+        self.task.withLock { $0 = nil }
+      }
+    }
+  }
+
+  /// The task is cancelled outside the lock, because `cancel()` runs the cancellation handlers
+  /// of the effect before it returns.
+  func cancel() {
+    token.close()
+    task.withLock { $0 }?.cancel()
+  }
+}
+
 /// Runs an effect for the items of one feedback under a policy.
 ///
-/// `receive` runs in the drain. It decides there which run to start and which to drop, so a
-/// replaced run loses its events at once and never calls its effect. The lane never waits for a
-/// cancelled run to end, so an effect that ignores cancellation does not delay a newer run.
+/// The loop calls `receive` and `cancel` inside the drain. `receive` decides there which run to
+/// start and which to cancel, so the order of the decisions is the order of the events. A run
+/// that is cancelled before its task runs never calls its effect. The lane never waits for a
+/// task to end, so an effect that ignores cancellation delays neither a newer run nor the end
+/// of the store.
 private final class Lane<Item: Sendable, Event: Sendable>: Sendable {
   typealias Effect = @Sendable (Item, _ emit: @Sendable (Event) -> Void) async -> Void
+
+  private struct State {
+    /// The runs that the lane can cancel, in the order they started. A run leaves when the lane
+    /// cancels it. A run of a merged or conflated lane also leaves when it ends.
+    var runs: [Run] = []
+    /// The newest item of a conflated lane that waits for the running effect to end.
+    var waiting: Item?
+  }
 
   private let policy: LanePolicy
   private let output: FeedbackOutput<Event>
   private let effect: Effect
-  /// The parent of every run's token: closing it drops the events of every run.
+  /// The parent of every run's token. A run that ended can still have events in the queue.
+  /// The lane no longer holds that run, so only this token can drop them when the lane ends.
   private let token = Token()
-  private let jobs: AsyncStream<Job>.Continuation
-  private let latest = Mutex<ReplaceableRun?>(nil)
-  private let waiting = ConflationSlot<Item>()
+  private let state = Mutex(State())
 
   init(_ policy: LanePolicy, output: FeedbackOutput<Event>, effect: @escaping Effect) {
     self.policy = policy
     self.output = output
     self.effect = effect
-    // The stream buffers every job, so none is lost before the lane task starts.
-    let (stream, continuation) = AsyncStream.makeStream(of: Job.self)
-    jobs = continuation
-    output.root.start { await runChildren(of: stream) }
   }
 
   func receive(_ item: Item?) {
     switch policy {
     case .latest:
-      let run = item.map { _ in ReplaceableRun(token: Token(parent: token)) }
-      latest.withLock { current in
-        defer { current = run }
-        return current
-      }?.cancel()
-      guard let item, let run else { return }
-      jobs.yield { await run { await self.execute(item, for: run.token) } }
+      cancelRuns()
+      if let item { start(item) }
     case .merged:
-      guard let item else { return }
-      jobs.yield { await self.execute(item, for: Token(parent: self.token)) }
+      if let item { start(item) }
     case .conflated:
-      guard waiting.offer(item) else { return }
-      jobs.yield {
-        while let item = self.waiting.take(), !Task.isCancelled {
-          await self.execute(item, for: Token(parent: self.token))
+      // An idle lane stays idle until `start`, because only a running task removes a run.
+      let isIdle = state.withLock { state in
+        if state.runs.isEmpty { return true }
+        state.waiting = item
+        return false
+      }
+      if isIdle, let item { start(item) }
+    }
+  }
+
+  func cancel() {
+    token.close()
+    cancelRuns()
+  }
+
+  private func cancelRuns() {
+    let runs = state.withLock { state in
+      defer { state.runs = [] }
+      return state.runs
+    }
+    for run in runs { run.cancel() }
+  }
+
+  /// The lane holds the run before the task exists, so a task that ends at once still finds its
+  /// run to remove.
+  private func start(_ item: Item) {
+    let run = Run(token: Token(parent: token))
+    state.withLock { $0.runs.append(run) }
+    run.start(on: output.executor) { [self] in
+      var next: Item? = item
+      while let item = next {
+        // A closed token means the run was cancelled, maybe before this task ran.
+        if !run.token.isClosed {
+          await effect(item) { [output] in output.send($0, run.token) }
         }
+        next = finish(run)
       }
     }
   }
 
-  func cancel() {
-    token.close()
-    jobs.finish()
-  }
-
-  private func execute(_ item: Item, for token: Token) async {
-    await withTaskCancellationHandler {
-      guard !Task.isCancelled, !token.isClosed else { return }
-      await effect(item) { [output] in output.send($0, token) }
-    } onCancel: {
-      token.close()
-    }
-  }
-}
-
-/// One run of a latest-wins lane. `cancel()` ends this run only: cancelling the group of the lane
-/// would not work, because a task added to a cancelled group starts cancelled.
-private final class ReplaceableRun: Sendable {
-  let token: Token
-  private let cancelled: AsyncStream<Never>
-  private let continuation: AsyncStream<Never>.Continuation
-
-  init(token: Token) {
-    self.token = token
-    (cancelled, continuation) = AsyncStream.makeStream(of: Never.self)
-  }
-
-  func cancel() {
-    token.close()
-    continuation.finish()
-  }
-
-  /// Runs `work` as a child and cancels it when `cancel()` runs. It returns when `work` ends.
-  func callAsFunction(_ work: @escaping Job) async {
-    await withTaskGroup(of: Void.self) { group in
-      group.addTask(operation: work)
-      group.addTask { [cancelled] in for await _ in cancelled {} }
-      await group.next()
-      group.cancelAll()
-    }
-  }
-}
-
-/// The state of a conflated lane: whether a job runs, and the one item that waits.
-private final class ConflationSlot<Item: Sendable>: Sendable {
-  private struct State {
-    var isRunning = false
-    var item: Item?
-  }
-
-  private let state = Mutex(State())
-
-  /// Stores `item` as the waiting item. Returns `true` when the caller must start a job.
-  func offer(_ item: Item?) -> Bool {
-    state.withLock { slot in
-      slot.item = item
-      guard item != nil, !slot.isRunning else { return false }
-      slot.isRunning = true
-      return true
-    }
-  }
-
-  /// Takes the waiting item. Ends the job when none waits.
-  func take() -> Item? {
-    state.withLock { slot in
-      defer { slot.item = nil }
-      if slot.item == nil { slot.isRunning = false }
-      return slot.item
+  /// Returns the waiting item for `run` to execute next. When none waits, the run leaves the
+  /// lane. Both happen under one lock, so `receive` sees either a running lane and stores its
+  /// item, or an idle lane and starts a run: no item is lost between the two.
+  ///
+  /// A latest lane keeps its ended run. The events of that run can still wait in the queue, and
+  /// the next item must close its token to drop them.
+  private func finish(_ run: Run) -> Item? {
+    state.withLock { state in
+      if let item = state.waiting.take() { return item }
+      if policy != .latest { state.runs.removeAll { $0 === run } }
+      return nil
     }
   }
 }
@@ -241,7 +215,7 @@ extension Feedback {
     }
   }
 
-  /// Runs `effect` for the items of each update under `policy`, on the store's effect root.
+  /// Runs `effect` for the items of each update under `policy`, on the store's effect executor.
   static func lane<Item: Sendable>(
     _ policy: LanePolicy,
     items: @escaping LaneItems<State, Event, Item>,
@@ -259,7 +233,7 @@ extension Feedback {
     }
   }
 
-  /// Runs `effect` inline in the drain and sends its event at once. Nothing runs on the effect root.
+  /// Runs `effect` inline in the drain and sends its event at once. It starts no task.
   static func inline<Item: Sendable>(
     items: @escaping LaneItems<State, Event, Item>,
     effect: @escaping @Sendable (Item) -> Event
