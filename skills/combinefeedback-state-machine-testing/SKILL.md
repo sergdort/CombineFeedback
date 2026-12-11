@@ -104,7 +104,7 @@ decides when effects run, so the state it reads is always the same.
    existing injection approach. Use immediate stubs so the loop settles instantly;
    use spies when you need to assert calls.
 2. `send` the event(s) under test. `send` reduces and queues effects; it does not run them.
-3. `await store.runCurrent()`. It runs every ready effect until each one waits again
+3. `store.runCurrent()`. It runs every ready effect until each one waits again
    (gate, clock sleep, stream) and reduces every event they sent.
 4. Assert on `state` with a plain `#expect`, and on your test double for side effects.
    No polling and no yielding.

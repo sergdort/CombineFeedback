@@ -39,7 +39,7 @@ final class LaneMemoryTests: XCTestCase {
     func run(_ count: Int) async {
       for index in 0 ..< count {
         store.send(.setRequest("\(index % 2)"))
-        await store.runCurrent()
+        store.runCurrent()
       }
     }
     await run(1000) // Lets the queues and the buffers reach their steady size.

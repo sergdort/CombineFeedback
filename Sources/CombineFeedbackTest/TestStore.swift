@@ -4,7 +4,7 @@ import CombineFeedback
 ///
 /// ```swift
 /// store.send(.fetchNext)
-/// await store.runCurrent()
+/// store.runCurrent()
 /// #expect(store.state.movies == [Movie(id: 1)])
 /// ```
 ///
@@ -26,7 +26,11 @@ import CombineFeedback
 /// or real I/O. `runCurrent()` does not wait for that work, and the test store has no other
 /// way to wait. Keep the contracts of the machine nonisolated, and pass fakes that answer on
 /// the thread that calls them.
-@MainActor
+///
+/// The test store is not tied to any actor, and it is not `Sendable`: use it from one place.
+/// It reduces events on the thread that calls `send` and `runCurrent()`. A machine whose
+/// synchronous effects need the main thread (for example `MainActor.assumeIsolated` in a
+/// synchronous `SideEffect`) must be tested from a `@MainActor` test.
 public final class TestStore<State: Sendable, Event: Sendable> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
   public var store: Store<State, Event> { held! }
@@ -61,10 +65,10 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// Runs every ready effect until each one waits again (on a gate, a clock sleep, a stream),
   /// and reduces every event they sent. Effects that those events start run too.
   ///
-  /// After it returns, a plain read of `state` is safe: no polling, no yielding. It is pure:
-  /// it never gives the main actor a turn and never waits for other executors (a `@MainActor`
-  /// step, an actor with a custom executor, a real queue).
-  public func runCurrent() async {
+  /// It is synchronous. After it returns, a plain read of `state` is safe: no polling, no
+  /// yielding. It never waits for other executors (a `@MainActor` step, an actor with a custom
+  /// executor, a real queue).
+  public func runCurrent() {
     effects.runCurrent()
   }
 

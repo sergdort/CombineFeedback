@@ -26,7 +26,7 @@ final class MoviesTestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
 
     XCTAssertEqual(store.state.status, .idle)
     XCTAssertEqual(store.state.movies, [movie(10)])
@@ -42,11 +42,11 @@ final class MoviesTestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.movies, [movie(1)])
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.movies, [movie(1), movie(2)])
   }
 
@@ -64,13 +64,13 @@ final class MoviesTestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
     guard case .failed = store.state.status else {
       return XCTFail("expected a failed status, got \(store.state.status)")
     }
 
     store.send(.retry)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.status, .idle)
     XCTAssertEqual(store.state.movies, [movie(10)])
   }

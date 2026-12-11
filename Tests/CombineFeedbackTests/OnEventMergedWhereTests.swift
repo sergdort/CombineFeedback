@@ -18,7 +18,7 @@ final class OnEventMergedWhereTests: XCTestCase {
     store.send(.requested(duplicate))
     XCTAssertEqual(store.state, Slots(running: ["a": 1]))
 
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(started.values, [first])
     XCTAssertEqual(store.state, Slots(finished: [first]))
   }
@@ -55,16 +55,16 @@ final class OnEventMergedWhereTests: XCTestCase {
 
     store.send(.requested(a))
     store.send(.requested(b))
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(started.values, [a, b])
     XCTAssertEqual(store.state, Slots(running: ["a": 1, "b": 2]))
 
     await gates["b"]?.open()
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Slots(running: ["a": 1], finished: [b]))
 
     await gates["a"]?.open()
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Slots(finished: [b, a]))
   }
 
@@ -75,9 +75,9 @@ final class OnEventMergedWhereTests: XCTestCase {
     let second = Command(id: 2, slot: "a")
 
     store.send(.requested(first))
-    await store.runCurrent()
+    store.runCurrent()
     store.send(.requested(second))
-    await store.runCurrent()
+    store.runCurrent()
 
     XCTAssertEqual(started.values, [first, second])
     XCTAssertEqual(store.state, Slots(finished: [first, second]))

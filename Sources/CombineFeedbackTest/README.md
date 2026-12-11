@@ -7,7 +7,7 @@ dependencies replaced through your machine's initializer. A test has one shape:
 
 ```swift
 store.send(.fetchNext)          // 1. send an event
-await store.runCurrent()        // 2. run the effects
+store.runCurrent()        // 2. run the effects
 #expect(store.state.movies == [Movie(id: 1)])   // 3. read the state
 ```
 
@@ -50,7 +50,7 @@ Add the product to your test target:
 let store = TestStore(initial: State, machine: SomeMachine)
 
 store.send(_ event: Event)      // reduce the event, queue its effects
-await store.runCurrent()        // run every ready effect until each one waits
+store.runCurrent()        // run every ready effect until each one waits
 store.state                     // the current state
 store.effects                   // the TestEffectExecutor that runs the effects
 store.store                     // the production Store, for example to scope it
@@ -70,8 +70,7 @@ TestEffectExecutor(order: .seeded(42))   // runs them in a random order that rep
   between two lines of synchronous test code.
 - **A gate release, a clock advance, or an `AsyncStream` yield only makes a task ready.**
   Call `runCurrent()` after each one to run it.
-- **`runCurrent()` is pure.** It never gives the main actor a turn and never waits for
-  other executors.
+- **`runCurrent()` is synchronous.** It never waits for other executors.
 - **A cancel is synchronous.** When an event replaces an effect, removes a child, or the
   test releases the store, the effect's task is cancelled and its cancellation handlers
   have run when `send` returns. The cancelled effect itself runs to its end in the next
@@ -127,15 +126,15 @@ struct Movies: StateMachine {
   // ... State (idle / loading / loaded), Event, reducer, OnChange(of: \.nextPage) ...
 }
 
-@Test @MainActor
-func appearingLoadsMovies() async {
+@Test
+func appearingLoadsMovies() {
   let store = TestStore(
     initial: Movies.State(),
     machine: Movies(fetch: { page in [Movie(id: page)] })   // immediate mock
   )
 
   store.send(.fetchNext)
-  await store.runCurrent()
+  store.runCurrent()
 
   #expect(store.state.status == .idle)
   #expect(store.state.movies == [Movie(id: 1)])
@@ -151,7 +150,7 @@ assertions.
 
 ```swift
 store.send(.fetchNext)
-await store.runCurrent()
+store.runCurrent()
 #expect(store.state.movies == [Movie(id: 1)])
 ```
 
@@ -164,7 +163,7 @@ right after `send`. The effect has not run yet, so the read has no race:
 store.send(.fetchNext)
 #expect(store.state.status == .loading)   // the spinner must appear...
 
-await store.runCurrent()
+store.runCurrent()
 #expect(store.state.status == .idle)      // ...before data lands
 ```
 
@@ -183,7 +182,7 @@ let store = TestStore(
 )
 
 store.send(.fetchNext)
-await store.runCurrent()
+store.runCurrent()
 #expect(calls.value == 1)   // fetched exactly once
 ```
 
@@ -198,11 +197,11 @@ let clock = TestClock()
 let store = TestStore(initial: Search.State(), machine: Search(fetch: ..., clock: clock))
 
 store.send(.queryChanged("sw"))
-await store.runCurrent()                        // the effect starts and sleeps on the clock
+store.runCurrent()                        // the effect starts and sleeps on the clock
 #expect(store.state.results.isEmpty)
 
 await clock.advance(by: .milliseconds(300))     // the sleep ends: the effect is ready
-await store.runCurrent()                        // the effect runs to its end
+store.runCurrent()                        // the effect runs to its end
 #expect(store.state.results == ["swift"])
 ```
 
@@ -223,6 +222,9 @@ The usual causes:
 
 ## Notes
 
-- `TestStore` is `@MainActor`. It drives the production `Store`, so anything that
-  stays on the effect executor in production can be tested here.
+- `TestStore` is not tied to any actor, and it is not `Sendable`: use it from one place.
+  It drives the production `Store`, so anything that stays on the effect executor in
+  production can be tested here. A machine whose synchronous effects need the main thread
+  (for example `MainActor.assumeIsolated` in a synchronous `SideEffect`) must be tested
+  from a `@MainActor` test.
 - To record every state, add a listener: `store.store.observe { states.append($0) }`.

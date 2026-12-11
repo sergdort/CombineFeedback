@@ -22,7 +22,7 @@ import Testing
         }
       )
       executor = store.effects
-      await store.runCurrent()
+      store.runCurrent()
     }
 
     #expect(executor?.pendingJobCount == nil, "pending jobs: \(executor?.pendingJobCount ?? 0)")
@@ -33,7 +33,7 @@ import Testing
     do {
       let store = TestStore(initial: LaneState(), machine: Machine<LaneState, LaneEvent> { laneReducer })
       executor = store.effects
-      await store.runCurrent()
+      store.runCurrent()
     }
 
     #expect(executor?.pendingJobCount == nil, "pending jobs: \(executor?.pendingJobCount ?? 0)")

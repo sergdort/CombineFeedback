@@ -388,13 +388,13 @@ struct SignInView: View {
 `CombineFeedbackTest` provides a `TestStore` for testing state machines by
 **destination, not journey**: drive the real loop with dependencies mocked
 through the machine's initializer. A test has one shape: `send`, then
-`await store.runCurrent()`, then read `store.state`.
+`store.runCurrent()`, then read `store.state`.
 
 ```swift
 import CombineFeedbackTest
 
-@Test @MainActor
-func appearingLoadsMovies() async {
+@Test
+func appearingLoadsMovies() {
     let store = TestStore(
         initial: Movies.State(),
         machine: Movies(fetch: { page in [Movie(id: page)] })
@@ -403,7 +403,7 @@ func appearingLoadsMovies() async {
     store.send(.fetchNext)
     #expect(store.state.status == .loading)
 
-    await store.runCurrent()
+    store.runCurrent()
     #expect(store.state.status == .idle)
     #expect(store.state.movies == [Movie(id: 1)])
 }
@@ -420,9 +420,9 @@ test clock (for example `TestClock`), then call `runCurrent()`:
 
 ```swift
 store.send(.queryChanged("swift"))
-await store.runCurrent()                      // the effect starts and sleeps on the clock
+store.runCurrent()                      // the effect starts and sleeps on the clock
 await clock.advance(by: .milliseconds(300))   // the sleep ends: the effect is ready
-await store.runCurrent()                      // the effect runs to its end
+store.runCurrent()                      // the effect runs to its end
 #expect(store.state.results == ["swift"])
 ```
 
@@ -489,7 +489,7 @@ An effect closure no longer inherits the main actor from the place where you wri
 
 | v1 | v2 |
 | --- | --- |
-| `store.send(e)`, then `await store.wait { $0.isLoaded }` | `store.send(e)`, then `await store.runCurrent()`, then `#expect(store.state.isLoaded)` |
+| `store.send(e)`, then `await store.wait { $0.isLoaded }` | `store.send(e)`, then `store.runCurrent()`, then `#expect(store.state.isLoaded)` |
 | two `wait`s in a row for a spinner, then data | `#expect` the spinner right after `send`, then `runCurrent()`, then `#expect` the data |
 | advance a scheduler, then `wait` | `runCurrent()`, advance an injected test clock, `runCurrent()` |
 | `wait` for a `@MainActor` effect, a real queue, or real I/O | not supported. Keep the effect on the effect executor: nonisolated contracts and fakes that answer on the calling thread |

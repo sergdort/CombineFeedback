@@ -460,7 +460,7 @@ final class TestEffectExecutorTests: XCTestCase {
 
     store.send(.setRequest("a"))
     XCTAssertEqual(store.state.responses, [])
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.responses, ["a"])
   }
 
@@ -474,7 +474,7 @@ final class TestEffectExecutorTests: XCTestCase {
 
     store.send(.setRequest("a"))
     XCTAssertEqual(progress.value, [])
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(progress.value, ["a"])
   }
 
@@ -491,11 +491,11 @@ final class TestEffectExecutorTests: XCTestCase {
     )
 
     store.send(.setRequest("a"))
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(progress.value, [], "the main actor step is still queued behind the test")
 
     await Task.yield()
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(progress.value, ["a"])
   }
 }

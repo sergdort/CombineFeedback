@@ -24,7 +24,7 @@ Primitives to expect:
   run on a `TestEffectExecutor`, only inside `runCurrent()`.
 - `store.send(_ event:)`: drives the loop exactly as production would. It reduces the
   event and queues the effects; it does not run them.
-- `await store.runCurrent()`: runs every ready effect until each one waits again, and
+- `store.runCurrent()`: runs every ready effect until each one waits again, and
   reduces every event they sent.
 - `store.state`: the current state.
 - `Reducer` is `public` with `callAsFunction`, so a reducer exposed as a property
@@ -51,15 +51,15 @@ func test_didLoad_appends_and_returns_to_idle() {
 ### Tier 2: TestStore Destination Tests
 
 ```swift
-@Test @MainActor
-func fetchNextLoadsMovies() async {
+@Test
+func fetchNextLoadsMovies() {
   let store = TestStore(
     initial: Movies.State(),
     machine: Movies(fetch: { page in [Movie(id: page)] })   // immediate stub
   )
 
   store.send(.fetchNext)
-  await store.runCurrent()
+  store.runCurrent()
 
   #expect(store.state.status == .idle)
   #expect(store.state.movies == [Movie(id: 1)])
@@ -81,11 +81,11 @@ let store = TestStore(initial: .init(), machine: Movies(fetch: { page in
 }))
 
 store.send(.fetchNext)
-await store.runCurrent()                       // the effect runs until the gate
+store.runCurrent()                       // the effect runs until the gate
 #expect(store.state.status == .loading)
 
 await gate.open()                              // only makes the effect ready
-await store.runCurrent()                       // the effect runs to its end
+store.runCurrent()                       // the effect runs to its end
 #expect(store.state.status == .idle)
 ```
 
@@ -103,7 +103,7 @@ let store = TestStore(
 )
 
 store.send(.fetchNext)
-await store.runCurrent()
+store.runCurrent()
 #expect(calls.value == 1)   // fetched exactly once
 ```
 
@@ -116,7 +116,7 @@ effect has not run yet, so the read has no race:
 store.send(.fetchNext)
 #expect(store.state.status == .loading)   // the spinner must appear...
 
-await store.runCurrent()
+store.runCurrent()
 #expect(store.state.status == .idle)      // ...before data lands
 ```
 
@@ -131,11 +131,11 @@ let clock = TestClock()
 let store = TestStore(initial: .init(), machine: Search(fetch: ..., clock: clock))
 
 store.send(.queryChanged("swift"))
-await store.runCurrent()                       // the effect sleeps on the clock
+store.runCurrent()                       // the effect sleeps on the clock
 #expect(store.state.results.isEmpty)
 
 await clock.advance(by: .milliseconds(300))    // the sleep ends: the effect is ready
-await store.runCurrent()
+store.runCurrent()
 #expect(store.state.results == ["swift"])
 ```
 

@@ -30,13 +30,13 @@ import Testing
     )
 
     store.send(.setRequest("s"))
-    await store.runCurrent()
+    store.runCurrent()
     store.send(.setRequest("sw"))
     // The sleep of "s" is due now. The sleep of "sw" starts in the next `runCurrent()`.
     clock.advance(by: .milliseconds(300))
-    await store.runCurrent()
+    store.runCurrent()
     clock.advance(by: .milliseconds(300))
-    await store.runCurrent()
+    store.runCurrent()
 
     #expect(apiCalls.values == ["sw"])
     #expect(store.state.values == ["sw"])
@@ -55,12 +55,12 @@ import Testing
       }
     )
     store.send(.setRequest("a"))
-    await store.runCurrent()
+    store.runCurrent()
 
     store.send(.setRequest("b"))
     #expect(probe.log == ["a.start", "a.cancel"])
 
-    await store.runCurrent()
+    store.runCurrent()
     #expect(probe.log == ["a.start", "a.cancel", "b.start"])
   }
 
@@ -76,7 +76,7 @@ import Testing
         }
       }
     )
-    await store.runCurrent()
+    store.runCurrent()
 
     store.send(.setRequest(nil))
     #expect(probe.log == ["a.start", "a.cancel"])
@@ -95,7 +95,7 @@ import Testing
     )
     store.send(.child(.setRequest("a")))
     store.send(.child(.setRequest("b")))
-    await store.runCurrent()
+    store.runCurrent()
 
     store.send(.close)
     #expect(probe.log == ["a.start", "b.start", "a.cancel", "b.cancel"])
@@ -112,7 +112,7 @@ import Testing
         }
       )
     )
-    await store.runCurrent()
+    store.runCurrent()
 
     store.send(.close)
     #expect(probe.log == ["a.start", "a.cancel"])
@@ -132,12 +132,12 @@ import Testing
       )
     )
     store.send(.child(.setRequest("a")))
-    await store.runCurrent()
+    store.runCurrent()
 
     store.send(.close)
     store.send(.open(LaneState()))
     probe.finish("a")
-    await store.runCurrent()
+    store.runCurrent()
 
     #expect(probe.log == ["a.start", "a.cancel", "a.end"])
     #expect(store.state.child?.values == [])
@@ -154,13 +154,13 @@ import Testing
         }
       )
     )
-    await store.runCurrent()
+    store.runCurrent()
     store.send(.child(.setRequest("b")))
 
     store.send(.close)
     store.send(.open(LaneState()))
     probe.finish("a")
-    await store.runCurrent()
+    store.runCurrent()
 
     #expect(probe.log == ["a.start", "a.cancel", "a.end"], "the waiting value must never run")
     #expect(store.state.child?.values == [])
@@ -181,7 +181,7 @@ import Testing
         }
       )
     )
-    await store.runCurrent()
+    store.runCurrent()
 
     closeAndOpenTheChildWhileTheEffectEnds("a", of: store, probe: probe)
 
@@ -201,7 +201,7 @@ import Testing
       )
     )
     store.send(.child(.setRequest("a")))
-    await store.runCurrent()
+    store.runCurrent()
 
     closeAndOpenTheChildWhileTheEffectEnds("a", of: store, probe: probe)
 
@@ -220,7 +220,7 @@ import Testing
         }
       )
     )
-    await store.runCurrent()
+    store.runCurrent()
 
     closeAndOpenTheChildWhileTheEffectEnds("a", of: store, probe: probe)
 
@@ -264,18 +264,18 @@ import Testing
         }
       )
     )
-    await store.runCurrent()
+    store.runCurrent()
     store.send(.child(.setRequest("b")))
     store.send(.close)
-    await store.runCurrent()
+    store.runCurrent()
 
     store.send(.open(LaneState(request: "c")))
-    await store.runCurrent()
+    store.runCurrent()
     probe.finish("c")
     store.send(.child(.setRequest("d")))
-    await store.runCurrent()
+    store.runCurrent()
     probe.finish("d")
-    await store.runCurrent()
+    store.runCurrent()
 
     #expect(probe.log == ["a.start", "a.cancel", "c.start", "c.end", "d.start", "d.end"])
     #expect(store.state.child?.values == ["c", "d"])
@@ -295,7 +295,7 @@ import Testing
     )
     store?.send(.setRequest("a"))
     store?.send(.setRequest("b"))
-    await store?.runCurrent()
+    store?.runCurrent()
 
     store = nil
     #expect(probe.log == ["a.start", "b.start", "a.cancel", "b.cancel"])

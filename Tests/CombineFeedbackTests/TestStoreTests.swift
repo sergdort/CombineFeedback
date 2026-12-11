@@ -104,7 +104,7 @@ final class TestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
 
     XCTAssertEqual(store.state, Fetcher.State(items: [10, 11], page: 1, status: .idle))
   }
@@ -116,11 +116,11 @@ final class TestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Fetcher.State(items: [10], page: 1, status: .idle))
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Fetcher.State(items: [10, 20], page: 2, status: .idle))
   }
 
@@ -136,7 +136,7 @@ final class TestStoreTests: XCTestCase {
     store.send(.fetchNext)
     XCTAssertEqual(store.state, Fetcher.State(status: .loading))
 
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Fetcher.State(items: [10], page: 1, status: .idle))
   }
 
@@ -153,11 +153,11 @@ final class TestStoreTests: XCTestCase {
     )
 
     store.send(.fetchNext)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Fetcher.State(status: .failed("FetchFailure()")))
 
     store.send(.retry)
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state, Fetcher.State(items: [10], page: 1, status: .idle))
   }
 
@@ -167,17 +167,17 @@ final class TestStoreTests: XCTestCase {
     let store = TestStore(initial: Search.State(), machine: Search(clock: clock))
 
     store.send(.setQuery("s"))
-    await store.runCurrent()  // The effect starts and sleeps.
+    store.runCurrent()  // The effect starts and sleeps.
     store.send(.setQuery("sw"))
-    await store.runCurrent()
+    store.runCurrent()
 
     clock.advance(by: .milliseconds(299))
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.searched, [])
 
     clock.advance(by: .milliseconds(1))
     XCTAssertEqual(store.state.searched, [], "the clock only makes the effect ready")
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.searched, ["sw"])
   }
 }
