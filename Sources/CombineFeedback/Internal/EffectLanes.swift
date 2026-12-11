@@ -61,86 +61,159 @@ private final class Run: Sendable {
   }
 }
 
-/// Runs an effect for the items of one feedback under a policy.
+/// What the three lanes share: the effect, the output, and the parent of the tokens of the runs.
+///
+/// A lane holds its runs, and cancels them, in its own way. The core only makes the runs and
+/// runs the effect inside one.
+private struct LaneCore<Item: Sendable, Event: Sendable>: Sendable {
+  typealias Effect = @Sendable (Item, _ emit: @Sendable (Event) -> Void) async -> Void
+
+  let output: FeedbackOutput<Event>
+  let effect: Effect
+  /// The parent of every run's token. A run that ended can still have events in the queue.
+  /// The lane no longer holds that run, so only this token can drop them when the lane ends.
+  let token = Token()
+
+  func makeRun() -> Run {
+    Run(token: Token(parent: token))
+  }
+
+  /// A lane holds the run before it calls this, so a task that ends at once still finds its run
+  /// to remove.
+  func start(_ run: Run, _ work: @escaping @Sendable () async -> Void) {
+    run.start(on: output.executor, work)
+  }
+
+  /// A closed token means the run was cancelled, maybe before its task ran.
+  func perform(_ item: Item, in run: Run) async {
+    if !run.token.isClosed {
+      await effect(item) { [output] in output.send($0, run.token) }
+    }
+  }
+
+  /// A lane calls this first in its `cancel()`: events of runs that already ended are dropped
+  /// from here on.
+  func close() {
+    token.close()
+  }
+}
+
+/// Runs an effect for the items of one feedback.
 ///
 /// The loop calls `receive` and `cancel` inside the drain. `receive` decides there which run to
 /// start and which to cancel, so the order of the decisions is the order of the events. A run
-/// that is cancelled before its task runs never calls its effect. The lane never waits for a
+/// that is cancelled before its task runs never calls its effect. A lane never waits for a
 /// task to end, so an effect that ignores cancellation delays neither a newer run nor the end
 /// of the store.
-private final class Lane<Item: Sendable, Event: Sendable>: Sendable {
-  typealias Effect = @Sendable (Item, _ emit: @Sendable (Event) -> Void) async -> Void
+private protocol EffectLane<Item>: Sendable {
+  associatedtype Item: Sendable
+  func receive(_ item: Item?)
+  func cancel()
+}
 
-  private struct State {
-    /// The runs that the lane can cancel, in the order they started. A run leaves when the lane
-    /// cancels it. A run of a merged or conflated lane also leaves when it ends.
-    var runs: [Run] = []
-    /// The newest item of a conflated lane that waits for the running effect to end.
-    var waiting: Item?
-  }
+/// A new item cancels the run and starts a new one. `nil` only cancels.
+///
+/// The lane keeps its ended run. The events of that run can still wait in the queue, and the
+/// next item must close its token to drop them.
+private final class LatestLane<Item: Sendable, Event: Sendable>: EffectLane {
+  private let core: LaneCore<Item, Event>
+  private let current = Mutex<Run?>(nil)
 
-  private let policy: LanePolicy
-  private let output: FeedbackOutput<Event>
-  private let effect: Effect
-  /// The parent of every run's token. A run that ended can still have events in the queue.
-  /// The lane no longer holds that run, so only this token can drop them when the lane ends.
-  private let token = Token()
-  private let state = Mutex(State())
-
-  init(_ policy: LanePolicy, output: FeedbackOutput<Event>, effect: @escaping Effect) {
-    self.policy = policy
-    self.output = output
-    self.effect = effect
+  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Item, Event>.Effect) {
+    core = LaneCore(output: output, effect: effect)
   }
 
   func receive(_ item: Item?) {
-    switch policy {
-    case .latest:
-      cancelRuns()
-      if let item { start(item) }
-    case .merged:
-      if let item { start(item) }
-    case .conflated:
-      // An idle lane stays idle until `start`, because only a running task removes a run.
-      let isIdle = state.withLock { state in
-        if state.runs.isEmpty { return true }
-        state.waiting = item
-        return false
-      }
-      if isIdle, let item { start(item) }
+    current.withLock { $0.take() }?.cancel()
+    guard let item else { return }
+    let run = core.makeRun()
+    current.withLock { $0 = run }
+    core.start(run) { [core] in await core.perform(item, in: run) }
+  }
+
+  func cancel() {
+    core.close()
+    current.withLock { $0.take() }?.cancel()
+  }
+}
+
+/// Every item starts its own run. A run leaves the lane when it ends. `nil` does nothing.
+private final class MergedLane<Item: Sendable, Event: Sendable>: EffectLane {
+  private let core: LaneCore<Item, Event>
+  /// The runs in the order they started.
+  private let runs = Mutex<[Run]>([])
+
+  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Item, Event>.Effect) {
+    core = LaneCore(output: output, effect: effect)
+  }
+
+  func receive(_ item: Item?) {
+    guard let item else { return }
+    let run = core.makeRun()
+    runs.withLock { $0.append(run) }
+    core.start(run) { [self] in
+      await core.perform(item, in: run)
+      runs.withLock { $0.removeAll { $0 === run } }
     }
   }
 
   func cancel() {
-    token.close()
-    cancelRuns()
-  }
-
-  private func cancelRuns() {
-    // A cancelled lane drops its waiting item, so a run that ignores cancellation does not
-    // keep it until the run ends.
-    let runs = state.withLock { state in
-      defer {
-        state.runs = []
-        state.waiting = nil
-      }
-      return state.runs
+    core.close()
+    let runs = runs.withLock { runs in
+      defer { runs = [] }
+      return runs
     }
     for run in runs { run.cancel() }
   }
+}
 
-  /// The lane holds the run before the task exists, so a task that ends at once still finds its
-  /// run to remove.
-  private func start(_ item: Item) {
-    let run = Run(token: Token(parent: token))
-    state.withLock { $0.runs.append(run) }
-    run.start(on: output.executor) { [self] in
-      var next: Item? = item
+/// One run at a time. An item that arrives while a run goes waits, and the newest waiting item
+/// runs next. While a run goes, `nil` clears the waiting item. An idle lane ignores `nil`.
+private final class ConflatedLane<Item: Sendable, Event: Sendable>: EffectLane {
+  private struct State {
+    var running: Run?
+    /// The newest item that waits for the running effect to end.
+    var waiting: Item?
+  }
+
+  private let core: LaneCore<Item, Event>
+  private let state = Mutex(State())
+
+  init(output: FeedbackOutput<Event>, effect: @escaping LaneCore<Item, Event>.Effect) {
+    core = LaneCore(output: output, effect: effect)
+  }
+
+  func receive(_ item: Item?) {
+    // An idle lane stays idle until it holds the run, because only the run leaves the lane.
+    let run = state.withLock { state -> Run? in
+      if state.running != nil {
+        state.waiting = item
+        return nil
+      }
+      guard item != nil else { return nil }
+      let run = core.makeRun()
+      state.running = run
+      return run
+    }
+    if let run, let item { start(run, item) }
+  }
+
+  func cancel() {
+    core.close()
+    // A cancelled lane drops its waiting item, so a run that ignores cancellation does not
+    // keep it until the run ends.
+    let run = state.withLock { state in
+      defer { state.waiting = nil }
+      return state.running.take()
+    }
+    run?.cancel()
+  }
+
+  private func start(_ run: Run, _ first: Item) {
+    core.start(run) { [self] in
+      var next: Item? = first
       while let item = next {
-        // A closed token means the run was cancelled, maybe before this task ran.
-        if !run.token.isClosed {
-          await effect(item) { [output] in output.send($0, run.token) }
-        }
+        await core.perform(item, in: run)
         next = finish(run)
       }
     }
@@ -148,14 +221,12 @@ private final class Lane<Item: Sendable, Event: Sendable>: Sendable {
 
   /// Returns the waiting item for `run` to execute next. When none waits, the run leaves the
   /// lane. Both happen under one lock, so `receive` sees either a running lane and stores its
-  /// item, or an idle lane and starts a run: no item is lost between the two.
-  ///
-  /// A latest lane keeps its ended run. The events of that run can still wait in the queue, and
-  /// the next item must close its token to drop them.
+  /// item, or an idle lane and starts a run: no item is lost between the two. A run that the lane
+  /// cancelled is no longer `running`, and leaves nothing to clear.
   private func finish(_ run: Run) -> Item? {
     state.withLock { state in
       if let item = state.waiting.take() { return item }
-      if policy != .latest { state.runs.removeAll { $0 === run } }
+      if state.running === run { state.running = nil }
       return nil
     }
   }
@@ -242,8 +313,23 @@ extension Feedback {
     items: @escaping LaneItems<State, Event, Item>,
     effect: @escaping @Sendable (Item, @Sendable (Event) -> Void) async -> Void
   ) -> Feedback {
+    switch policy {
+    case .latest:
+      running(items) { LatestLane(output: $0, effect: effect) }
+    case .merged:
+      running(items) { MergedLane(output: $0, effect: effect) }
+    case .conflated:
+      running(items) { ConflatedLane(output: $0, effect: effect) }
+    }
+  }
+
+  /// Makes a lane for each start of the feedback and gives it the items of each update.
+  private static func running<Item: Sendable, Lane: EffectLane<Item>>(
+    _ items: @escaping LaneItems<State, Event, Item>,
+    makeLane: @escaping @Sendable (FeedbackOutput<Event>) -> Lane
+  ) -> Feedback {
     Feedback { output in
-      let lane = Lane(policy, output: output, effect: effect)
+      let lane = makeLane(output)
       let next = items()
       return RunningFeedback(
         receive: { state, event in
