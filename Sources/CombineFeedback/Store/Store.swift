@@ -14,6 +14,12 @@
 open class Store<State: Sendable, Event: Sendable>: @unchecked Sendable {
   private let box: any StoreBox<State, Event>
 
+  /// The object that owns the loop. A store and every scope of it return the same object, and it
+  /// goes away with the last of them.
+  package var loopOwner: AnyObject {
+    box.loopOwner
+  }
+
   /// The state after the last reduction.
   public var state: State {
     box.current

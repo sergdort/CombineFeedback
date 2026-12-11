@@ -38,4 +38,31 @@ import Testing
 
     #expect(executor?.pendingJobCount == nil, "pending jobs: \(executor?.pendingJobCount ?? 0)")
   }
+
+  /// A scoped store keeps the loop alive. The release of the test store must not run the
+  /// effects of a loop that another store still uses.
+  @Test func aReleasedTestStoreLeavesTheEffectsOfALoopThatAScopedStoreKeepsAlive() async {
+    let scoped: Store<[String], LaneEvent>
+    let executor: TestEffectExecutor
+    do {
+      let store = TestStore(
+        initial: LaneState(),
+        machine: Machine<LaneState, LaneEvent> {
+          laneReducer
+          OnChange<LaneState, LaneEvent, String>(of: \.request) { request async in .response(request) }
+        }
+      )
+      scoped = store.store.scope(getValue: { $0.values })
+      executor = store.effects
+      store.send(.setRequest("a"))
+      #expect(executor.pendingJobCount == 1)
+    }
+
+    #expect(executor.pendingJobCount == 1, "pending jobs: \(executor.pendingJobCount)")
+    #expect(scoped.state == [])
+
+    // The scoped store is the owner now, so the test runs the effect itself.
+    executor.runCurrent()
+    #expect(scoped.state == ["a"])
+  }
 }

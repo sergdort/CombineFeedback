@@ -5,6 +5,8 @@ protocol StoreBox<State, Event>: Sendable {
 
   var current: State { get }
   var states: StateSequence<State> { get }
+  /// The object that owns the loop. It is the root box, also for a scoped box.
+  var loopOwner: AnyObject { get }
 
   func send(_ event: Event)
 
@@ -41,6 +43,8 @@ final class RootStoreBox<State: Sendable, Event: Sendable>: StoreBox {
     floodgate.end()
   }
 
+  var loopOwner: AnyObject { self }
+
   var current: State {
     floodgate.state
   }
@@ -75,6 +79,8 @@ struct ScopedStoreBox<RootState: Sendable, RootEvent: Sendable, State: Sendable,
   let root: RootStoreBox<RootState, RootEvent>
   let state: @Sendable (RootState) -> State
   let event: @Sendable (Event) -> RootEvent
+
+  var loopOwner: AnyObject { root }
 
   var current: State {
     state(root.current)

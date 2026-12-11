@@ -72,10 +72,11 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// ready task that never runs keeps the executor and everything the effect holds alive, so
   /// the test store runs the cancelled tasks to their end.
   ///
-  /// It does nothing when another object still holds `store`: that store is not released yet.
+  /// It does nothing when another store, for example a scope of `store`, still keeps the loop
+  /// alive: that loop is not released yet.
   deinit {
-    guard isKnownUniquelyReferenced(&held) else { return }
+    weak var loopOwner = held?.loopOwner
     held = nil
-    effects.runCurrent()
+    if loopOwner == nil { effects.runCurrent() }
   }
 }
