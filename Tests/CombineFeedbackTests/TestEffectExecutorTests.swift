@@ -335,12 +335,15 @@ final class TestEffectExecutorTests: XCTestCase {
     )
 
     store.send(event: .setRequest("a"))
-    let deadline = Date().addingTimeInterval(2)
-    while store.state.responses.isEmpty, Date() < deadline {
-      await Task.yield()
+    // The effect runs on another thread, so the test waits for the state that holds its
+    // response. No clock is part of the wait.
+    var responses: [String] = []
+    for await state in store.states where !state.responses.isEmpty {
+      responses = state.responses
+      break
     }
 
-    XCTAssertEqual(store.state.responses, ["a"])
+    XCTAssertEqual(responses, ["a"])
   }
 
   func test_latest_wins_drops_the_output_of_the_cancelled_effect() async {

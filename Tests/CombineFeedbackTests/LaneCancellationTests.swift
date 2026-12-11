@@ -43,7 +43,7 @@ import Testing
   }
 
   @Test func aNewValueCancelsTheRunningEffectBeforeSendReturns() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneState(),
       machine: Machine<LaneState, LaneEvent> {
@@ -65,7 +65,7 @@ import Testing
   }
 
   @Test func aNilValueCancelsTheRunningEffectBeforeSendReturns() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneState(request: "a"),
       machine: Machine<LaneState, LaneEvent> {
@@ -83,7 +83,7 @@ import Testing
   }
 
   @Test func closingAChildCancelsItsMergedEffectsBeforeSendReturns() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneParentState(child: LaneState()),
       machine: parentMachine(
@@ -102,7 +102,7 @@ import Testing
   }
 
   @Test func closingAChildCancelsItsConflatedEffectBeforeSendReturns() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneParentState(child: LaneState(request: "a")),
       machine: parentMachine(
@@ -121,7 +121,7 @@ import Testing
   /// The effects ignore the cancellation and answer after the child closed and opened again.
   /// Their events belong to the first child, so the second child must not get them.
   @Test func aClosedChildDropsTheEventsOfItsMergedEffects() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneParentState(child: LaneState()),
       machine: parentMachine(
@@ -144,7 +144,7 @@ import Testing
   }
 
   @Test func aClosedChildDropsTheEventOfItsConflatedEffectAndItsWaitingValue() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneParentState(child: LaneState(request: "a")),
       machine: parentMachine(
@@ -169,7 +169,7 @@ import Testing
   /// A conflated lane that was cancelled while a value waited must not stay busy: the child that
   /// opens next runs its own values.
   @Test func aConflatedLaneRunsAgainAfterItWasCancelledWhileAValueWaited() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     let store = TestStore(
       initial: LaneParentState(child: LaneState(request: "a")),
       machine: parentMachine(
@@ -197,7 +197,7 @@ import Testing
   }
 
   @Test func releasingTheStoreCancelsEveryRunningEffectBeforeTheReleaseReturns() async {
-    let probe = CancellationProbe()
+    let probe = EffectProbe()
     var store: TestStore<LaneState, LaneEvent>? = TestStore(
       initial: LaneState(),
       machine: Machine<LaneState, LaneEvent> {
