@@ -54,8 +54,10 @@ struct StoreBindingTests {
     let store = Store(initial: Form(), machine: form)
     let binding = StoreBinding(store)
 
-    // The background send ends before `sync` returns; its update waits in the main queue.
-    DispatchQueue.global().sync { store.send(event: .setName("old")) }
+    // The send ends before this call returns; its update waits in the main queue.
+    sendFromABackgroundThread(.setName("old"), to: store)
+    #expect(binding.wrappedValue.name == "")
+
     binding.send(.setName("new"))
     #expect(binding.wrappedValue.name == "new")
 
@@ -202,6 +204,23 @@ struct StoreBindingTests {
     #expect(binding.wrappedValue == last)
     observation.cancel()
   }
+}
+
+/// Runs the send on a real background thread (`DispatchQueue.global().sync` would run it on the
+/// calling thread) and joins the thread. Not async, because `DispatchGroup.wait()` is not
+/// available in an async context.
+private func sendFromABackgroundThread<State: Sendable, Event: Sendable>(
+  _ event: Event,
+  to store: Store<State, Event>
+) {
+  let sent = DispatchGroup()
+  sent.enter()
+  Thread.detachNewThread {
+    #expect(!Thread.isMainThread)
+    store.send(event: event)
+    sent.leave()
+  }
+  sent.wait()
 }
 
 private struct Form: Equatable, Sendable {
