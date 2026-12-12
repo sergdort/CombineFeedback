@@ -1,137 +1,144 @@
-import Combine
-import SwiftUI
+/// What a `Store` talks to: a loop, or a part of one.
+protocol StoreBox<State, Event>: Sendable {
+  associatedtype State: Sendable
+  associatedtype Event: Sendable
 
-internal class RootStoreBox<State, Event>: StoreBoxBase<State, Event> {
-  private let subject: CurrentValueSubject<State, Never>
+  var current: State { get }
+  var states: StateSequence<State> { get }
+  /// The object that owns the loop. It is the root box, also for a scoped box.
+  var loopOwner: AnyObject { get }
 
-  private let inputObserver: (Event) -> Void
-  private var bag = Set<AnyCancellable>()
+  func send(_ event: Event)
 
-  override var _current: State {
-    subject.value
-  }
+  func observe(
+    onState: @escaping @Sendable (State) -> Void,
+    onEnd: @escaping @Sendable () -> Void
+  ) -> StoreObservation
 
-  override var publisher: AnyPublisher<State, Never> {
-    subject.eraseToAnyPublisher()
-  }
+  func scoped<S: Sendable, E: Sendable>(
+    state: @escaping @Sendable (State) -> S,
+    event: @escaping @Sendable (E) -> Event
+  ) -> any StoreBox<S, E>
+}
+
+/// Owns the loop of a store. The loop ends when the last store over it goes away.
+final class RootStoreBox<State: Sendable, Event: Sendable>: StoreBox {
+  private let floodgate: Floodgate<State, Event>
 
   init<M: StateMachine>(
     initial: State,
     machine: M,
     effectExecutor: (any TaskExecutor)?
   ) where M.State == State, M.Event == Event {
-    let input = Feedback<State, Event>.input
     let resolved = machine._resolve()
-    self.subject = CurrentValueSubject(initial)
-    self.inputObserver = input.observer
-    Publishers.FeedbackLoop(
-      initial: initial,
-      reduce: resolved.reducer,
-      feedbacks: resolved.feedbacks.appending(input.feedback),
-      effectExecutor: effectExecutor
+    floodgate = Floodgate(
+      state: initial,
+      reducer: resolved.reducer,
+      feedbacks: resolved.feedbacks,
+      executor: effectExecutor
     )
-    .sink(receiveValue: { [subject] state in
-      subject.send(state)
-    })
-    .store(in: &bag)
   }
 
-  override func send(event: Event) {
-    self.inputObserver(event)
+  deinit {
+    floodgate.end()
   }
 
-  override func scoped<S, E>(
-    getValue: @Sendable @escaping (State) -> S,
-    event: @Sendable @escaping (E) -> Event
-  ) -> StoreBoxBase<S, E> {
-    ScopedStoreBox<State, Event, S, E>(
-      parent: self,
-      getValue: getValue,
-      event: event
+  var loopOwner: AnyObject { self }
+
+  var current: State {
+    floodgate.state
+  }
+
+  var states: StateSequence<State> {
+    StateSequence { [weak self] onState, onEnd in
+      self?.observe(onState: onState, onEnd: onEnd)
+    }
+  }
+
+  func send(_ event: Event) {
+    floodgate.send(event)
+  }
+
+  func observe(
+    onState: @escaping @Sendable (State) -> Void,
+    onEnd: @escaping @Sendable () -> Void
+  ) -> StoreObservation {
+    floodgate.observe(onState: onState, onEnd: onEnd)
+  }
+
+  func scoped<S: Sendable, E: Sendable>(
+    state: @escaping @Sendable (State) -> S,
+    event: @escaping @Sendable (E) -> Event
+  ) -> any StoreBox<S, E> {
+    ScopedStoreBox(root: self, state: state, event: event)
+  }
+}
+
+/// A part of a loop. It points at the root, so a scope of a scope adds no layer.
+struct ScopedStoreBox<RootState: Sendable, RootEvent: Sendable, State: Sendable, Event: Sendable>: StoreBox {
+  let root: RootStoreBox<RootState, RootEvent>
+  let state: @Sendable (RootState) -> State
+  let event: @Sendable (Event) -> RootEvent
+
+  var loopOwner: AnyObject { root }
+
+  var current: State {
+    state(root.current)
+  }
+
+  var states: StateSequence<State> {
+    StateSequence { [weak root, state] onState, onEnd in
+      root?.observe(onState: { onState(state($0)) }, onEnd: onEnd)
+    }
+  }
+
+  func send(_ event: Event) {
+    root.send(self.event(event))
+  }
+
+  func observe(
+    onState: @escaping @Sendable (State) -> Void,
+    onEnd: @escaping @Sendable () -> Void
+  ) -> StoreObservation {
+    root.observe(onState: { [state] in onState(state($0)) }, onEnd: onEnd)
+  }
+
+  func scoped<S: Sendable, E: Sendable>(
+    state: @escaping @Sendable (State) -> S,
+    event: @escaping @Sendable (E) -> Event
+  ) -> any StoreBox<S, E> {
+    ScopedStoreBox<RootState, RootEvent, S, E>(
+      root: root,
+      state: { [outer = self.state] in state(outer($0)) },
+      event: { [outer = self.event] in outer(event($0)) }
     )
   }
 }
 
-internal class ScopedStoreBox<RootState, RootEvent, ScopedState, ScopedEvent>: StoreBoxBase<ScopedState, ScopedEvent> {
-  private let parent: StoreBoxBase<RootState, RootEvent>
-  private let getValue: @Sendable (RootState) -> ScopedState
-  private let eventTransform: @Sendable (ScopedEvent) -> RootEvent
+/// The states of a store. Each iteration observes the store on its own, and holds the store
+/// weakly: the iteration ends when the store goes away.
+struct StateSequence<State: Sendable>: AsyncSequence, Sendable {
+  typealias Subscribe = @Sendable (
+    _ onState: @escaping @Sendable (State) -> Void,
+    _ onEnd: @escaping @Sendable () -> Void
+  ) -> StoreObservation?
 
-  override var _current: ScopedState {
-    getValue(parent._current)
-  }
+  /// Returns `nil` when the store is gone.
+  let subscribe: Subscribe
 
-  override var publisher: AnyPublisher<ScopedState, Never> {
-    parent.publisher.map(getValue).eraseToAnyPublisher()
-  }
-
-  init(
-    parent: StoreBoxBase<RootState, RootEvent>,
-    getValue: @Sendable @escaping (RootState) -> ScopedState,
-    event: @Sendable @escaping (ScopedEvent) -> RootEvent
-  ) {
-    self.parent = parent
-    self.getValue = getValue
-    self.eventTransform = event
-  }
-
-  override func send(event: ScopedEvent) {
-    parent.send(event: eventTransform(event))
-  }
-
-  override func scoped<S, E>(
-    getValue: @Sendable @escaping (ScopedState) -> S,
-    event: @Sendable @escaping (E) -> ScopedEvent
-  ) -> StoreBoxBase<S, E> {
-    let outerGetValue = self.getValue
-    let outerEventTransform = self.eventTransform
-    return ScopedStoreBox<RootState, RootEvent, S, E>(
-      parent: self.parent) { rootState in
-        getValue(outerGetValue(rootState))
-      } event: { e in
-        outerEventTransform(event(e))
+  func makeAsyncIterator() -> AsyncStream<State>.Iterator {
+    // The buffer holds one state, so a slow reader gets the newest state and skips the others.
+    AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+      // The handler is set before the subscription, because a handler that is set after the
+      // stream ended is never called, and would keep the observation alive.
+      let observation = Protected<StoreObservation?>(nil)
+      continuation.onTermination = { _ in
+        observation.withLock { $0.take() }?.cancel()
       }
+      guard let subscribed = subscribe({ continuation.yield($0) }, { continuation.finish() }) else {
+        return continuation.finish()
+      }
+      observation.withLock { $0 = subscribed }
+    }.makeAsyncIterator()
   }
-}
-
-internal class StoreBoxBase<State, Event> {
-  /// Loop Internal SPI
-  var _current: State { subclassMustImplement() }
-
-  var publisher: AnyPublisher<State, Never> { subclassMustImplement() }
-
-  func send(event: Event) {
-    subclassMustImplement()
-  }
-
-  final func scoped<S, E>(
-    to scope: WritableKeyPath<State, S>,
-    event: @Sendable @escaping (E) -> Event
-  ) -> StoreBoxBase<S, E> {
-    let box = SendableKeyPath(keyPath: scope)
-    return self.scoped(
-      getValue: { state in
-        return state[keyPath: box.keyPath]
-      },
-      event: event
-    )
-  }
-
-  func scoped<S, E>(
-    getValue: @Sendable @escaping (State) -> S,
-    event: @Sendable @escaping (E) -> Event
-  ) -> StoreBoxBase<S, E> {
-    subclassMustImplement()
-  }
-}
-
-// Key paths are immutable metadata, so sharing one across threads is safe.
-// The wrapper keeps key-path projections free of non-Sendable captures.
-private struct SendableKeyPath<Root, Value>: @unchecked Sendable {
-  let keyPath: WritableKeyPath<Root, Value>
-}
-
-@inline(never)
-private func subclassMustImplement(function: StaticString = #function) -> Never {
-  fatalError("Subclass must implement `\(function)`.")
 }

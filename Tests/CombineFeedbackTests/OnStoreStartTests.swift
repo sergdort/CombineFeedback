@@ -1,23 +1,17 @@
-import Combine
 import CombineFeedback
+import CombineFeedbackTest
 import Foundation
 import XCTest
 
 final class OnStoreStartTests: XCTestCase {
-  func test_onStoreStart_subscribes_once_for_store_lifetime() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onStoreStart_subscribes_once_for_store_lifetime() async {
     let source = ControlledAsyncSequence<OnStoreStartEvent>()
     let factoryCalls = LockedCounter()
-    let (states, stateContinuation) = makeStateStream()
-    let system = Publishers.system(
+    var store: Store<OnStoreStartState, OnStoreStartEvent>? = Store(
       initial: OnStoreStartState(),
       machine: makeMachine(source: source, factoryCalls: factoryCalls)
     )
-
-    let cancellable = system.sink { stateContinuation.yield($0) }
+    let (states, observation) = recordStates(of: store)
     await source.waitForIterator()
     var iterator = states.makeAsyncIterator()
     let initialState = await iterator.next()
@@ -36,24 +30,18 @@ final class OnStoreStartTests: XCTestCase {
     XCTAssertEqual(factoryCalls.value, 1)
     XCTAssertEqual(source.numberOfIterators, 1)
 
-    cancellable.cancel()
+    store = nil
     await source.waitForTermination()
-    stateContinuation.finish()
+    observation?.cancel()
   }
 
-  func test_onStoreStart_forwards_sequence_events() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onStoreStart_forwards_sequence_events() async {
     let source = ControlledAsyncSequence<OnStoreStartEvent>()
-    let (states, stateContinuation) = makeStateStream()
-    let system = Publishers.system(
+    var store: Store<OnStoreStartState, OnStoreStartEvent>? = Store(
       initial: OnStoreStartState(),
       machine: makeMachine(source: source)
     )
-
-    let cancellable = system.sink { stateContinuation.yield($0) }
+    let (states, observation) = recordStates(of: store)
     await source.waitForIterator()
     var iterator = states.makeAsyncIterator()
     _ = await iterator.next()
@@ -62,19 +50,14 @@ final class OnStoreStartTests: XCTestCase {
     let forwardedState = await iterator.next()
     XCTAssertEqual(forwardedState, OnStoreStartState(values: ["forwarded"]))
 
-    cancellable.cancel()
+    store = nil
     await source.waitForTermination()
-    stateContinuation.finish()
+    observation?.cancel()
   }
 
-  func test_onStoreStart_accepts_raw_asyncStream() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onStoreStart_accepts_raw_asyncStream() async {
     let stream = AsyncStream<OnStoreStartEvent>.makeStream()
-    let (states, stateContinuation) = makeStateStream()
-    let system = Publishers.system(
+    var store: Store<OnStoreStartState, OnStoreStartEvent>? = Store(
       initial: OnStoreStartState(),
       machine: Machine {
         makeReducer(blockControl: nil, reducedValues: nil)
@@ -83,8 +66,7 @@ final class OnStoreStartTests: XCTestCase {
         }
       }
     )
-
-    let cancellable = system.sink { stateContinuation.yield($0) }
+    let (states, observation) = recordStates(of: store)
     var iterator = states.makeAsyncIterator()
     _ = await iterator.next()
 
@@ -93,25 +75,18 @@ final class OnStoreStartTests: XCTestCase {
     XCTAssertEqual(stateAfterRawEvent, OnStoreStartState(values: ["raw stream"]))
 
     stream.continuation.finish()
-    cancellable.cancel()
-    stateContinuation.finish()
+    store = nil
+    observation?.cancel()
   }
 
-  func test_onStoreStart_does_not_restart_after_finite_sequence_finishes() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onStoreStart_does_not_restart_after_finite_sequence_finishes() async {
     let source = ControlledAsyncSequence<OnStoreStartEvent>()
-    let input = OnStoreStartInput()
     let factoryCalls = LockedCounter()
-    let (states, stateContinuation) = makeStateStream()
-    let system = Publishers.system(
+    var store: Store<OnStoreStartState, OnStoreStartEvent>? = Store(
       initial: OnStoreStartState(),
-      machine: makeMachine(source: source, factoryCalls: factoryCalls, input: input)
+      machine: makeMachine(source: source, factoryCalls: factoryCalls)
     )
-
-    let cancellable = system.sink { stateContinuation.yield($0) }
+    let (states, observation) = recordStates(of: store)
     await source.waitForIterator()
     var iterator = states.makeAsyncIterator()
     _ = await iterator.next()
@@ -122,8 +97,8 @@ final class OnStoreStartTests: XCTestCase {
     XCTAssertEqual(finiteState, OnStoreStartState(values: ["finite"]))
     await source.waitForTermination()
 
-    // A separate feedback drives a real state event after the sequence ended.
-    input.send(.append("after termination"))
+    // A real state event arrives after the sequence ended.
+    store?.send(event: .append("after termination"))
     let stateAfterTermination = await iterator.next()
     XCTAssertEqual(
       stateAfterTermination,
@@ -132,17 +107,13 @@ final class OnStoreStartTests: XCTestCase {
     XCTAssertEqual(factoryCalls.value, 1)
     XCTAssertEqual(source.numberOfIterators, 1)
 
-    cancellable.cancel()
-    stateContinuation.finish()
+    store = nil
+    observation?.cancel()
   }
 
-  func test_onStoreStart_store_cancellation_drops_queued_events() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onStoreStart_store_cancellation_drops_queued_events() async {
     let source = ControlledAsyncSequence<OnStoreStartEvent>()
-    let input = OnStoreStartInput()
+    let input = ControlledAsyncSequence<OnStoreStartEvent>()
     let blockControl = BlockingControl()
     let reducedValues = LockedArray<String>()
     var store: Store<OnStoreStartState, OnStoreStartEvent>? = Store(
@@ -155,46 +126,41 @@ final class OnStoreStartTests: XCTestCase {
       )
     )
 
-    let cancellable: AnyCancellable
-    do {
-      let currentStore = try XCTUnwrap(store)
-      cancellable = currentStore.publisher.sink { _ in }
-    }
     await source.waitForIterator()
+    await input.waitForIterator()
 
-    DispatchQueue.global().async {
-      input.send(.block)
-    }
+    // An effect sends `.block`, so no thread that holds the store is inside the reducer and
+    // `store = nil` below can end the store while the reducer is still blocked.
+    input.yield(.block)
     blockControl.waitUntilStarted()
 
-    // The first sequence output reaches Floodgate while the reducer lock is
-    // held by `.block`, so it is queued and `process` returns. `next()` call 2
-    // can only begin after that output has returned to the sequence iterator.
+    // The first sequence output reaches the Floodgate while the `.block` reduction holds the
+    // drain, so it is queued and the send returns. `next()` call 2 can only begin after that
+    // output has returned to the sequence iterator.
     source.yield(.append("queued"))
     source.yield(.append("also queued"))
     await source.waitForNextCall(2)
 
+    // The release ends the queue at once: the two queued outputs are dropped. The lanes are
+    // cancelled inside the drain, so the sequence ends after the blocked reduction returns.
+    withExtendedLifetime(store) {}
     store = nil
-    await source.waitForTermination()
     blockControl.unblock()
     blockControl.waitUntilFinished()
+    await source.waitForTermination()
 
     XCTAssertEqual(reducedValues.values, ["block"])
-    cancellable.cancel()
   }
 
-  func test_onStoreStart_cancel_after_next_returns_still_terminates_the_sequence() async throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
+  func test_onStoreStart_cancel_after_next_returns_still_terminates_the_sequence() {
     // Producers such as AsyncStream learn that an observer is gone only when a
     // cancelled task calls next(). This sequence cancels the observing task
     // after next() returns a value, which is the window where cancellation
     // used to end the loop without telling the producer.
+    let effects = TestEffectExecutor()
     let source = ControlledAsyncSequence<OnStoreStartEvent>()
     let reducedValues = LockedArray<String>()
-    let system = Publishers.system(
+    let store = Store<OnStoreStartState, OnStoreStartEvent>(
       initial: OnStoreStartState(),
       machine: Machine {
         makeReducer(blockControl: nil, reducedValues: reducedValues)
@@ -205,28 +171,24 @@ final class OnStoreStartTests: XCTestCase {
         > {
           CancelsObserverAfterEachValue(base: source.sequence)
         }
-      }
+      },
+      effects: effects
     )
+    effects.runCurrent()
+    XCTAssertFalse(source.hasTerminated)
 
-    let cancellable = system.sink { _ in }
-    await source.waitForIterator()
     source.yield(.append("after cancel"))
+    effects.runCurrent()
 
-    let terminated = expectation(description: "the source sequence terminates")
-    Task {
-      await source.waitForTermination()
-      terminated.fulfill()
-    }
-    await fulfillment(of: [terminated], timeout: 2)
-
-    XCTAssertEqual(reducedValues.values, [])
-    cancellable.cancel()
+    XCTAssertTrue(source.hasTerminated, "the cancelled task called next() again")
+    // The task cancelled itself. The lane did not cancel the run, so its event is not stale.
+    XCTAssertEqual(reducedValues.values, ["after cancel"])
+    withExtendedLifetime(store) {}
   }
 }
 
 /// Cancels the task that iterates it after each value it returns, so a test can
 /// place cancellation between `next()` and the loop body without timing.
-@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
 private struct CancelsObserverAfterEachValue<Base: AsyncSequence & Sendable>: AsyncSequence, Sendable
 where Base.Failure == Never {
   typealias Element = Base.Element
@@ -251,17 +213,22 @@ where Base.Failure == Never {
   }
 }
 
-@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
 private func makeMachine(
   source: ControlledAsyncSequence<OnStoreStartEvent>,
   factoryCalls: LockedCounter? = nil,
-  input: OnStoreStartInput? = nil,
+  input: ControlledAsyncSequence<OnStoreStartEvent> = ControlledAsyncSequence(),
   blockControl: BlockingControl? = nil,
   reducedValues: LockedArray<String>? = nil
 ) -> Machine<OnStoreStartState, OnStoreStartEvent> {
   Machine {
     makeReducer(blockControl: blockControl, reducedValues: reducedValues)
-    makeInputFeedback(input)
+    OnStoreStart<
+      OnStoreStartState,
+      OnStoreStartEvent,
+      ControlledAsyncSequence<OnStoreStartEvent>.Sequence
+    > {
+      input.sequence
+    }
     OnStoreStart<
       OnStoreStartState,
       OnStoreStartEvent,
@@ -272,17 +239,6 @@ private func makeMachine(
       }
       return source.sequence
     }
-  }
-}
-
-private func makeInputFeedback(
-  _ input: OnStoreStartInput?
-) -> Feedback<OnStoreStartState, OnStoreStartEvent> {
-  Feedback.custom { _, output in
-    guard let input else {
-      return Empty<Never, Never>().eraseToAnyPublisher()
-    }
-    return input.subject.enqueue(to: output).eraseToAnyPublisher()
   }
 }
 
@@ -304,21 +260,14 @@ private func makeReducer(
   }
 }
 
-private func makeStateStream() -> (
-  AsyncStream<OnStoreStartState>,
-  AsyncStream<OnStoreStartState>.Continuation
-) {
-  var continuation: AsyncStream<OnStoreStartState>.Continuation!
-  let stream = AsyncStream<OnStoreStartState> { continuation = $0 }
-  return (stream, continuation)
-}
-
-private final class OnStoreStartInput: @unchecked Sendable {
-  let subject = PassthroughSubject<OnStoreStartEvent, Never>()
-
-  func send(_ event: OnStoreStartEvent) {
-    subject.send(event)
-  }
+/// Returns every state of `store` in order, starting with the current state. The stream has
+/// no limit, so a slow reader loses no state. `Store.states` keeps only the newest state.
+private func recordStates(
+  of store: Store<OnStoreStartState, OnStoreStartEvent>?
+) -> (AsyncStream<OnStoreStartState>, StoreObservation?) {
+  let (stream, continuation) = AsyncStream<OnStoreStartState>.makeStream()
+  let observation = store?.observe { continuation.yield($0) }
+  return (stream, observation)
 }
 
 private final class BlockingControl: @unchecked Sendable {
@@ -348,11 +297,11 @@ private final class BlockingControl: @unchecked Sendable {
   }
 }
 
-private struct OnStoreStartState: Equatable {
+private struct OnStoreStartState: Equatable, Sendable {
   var values: [String] = []
 }
 
-private enum OnStoreStartEvent {
+private enum OnStoreStartEvent: Sendable {
   case append(String)
   case block
 }

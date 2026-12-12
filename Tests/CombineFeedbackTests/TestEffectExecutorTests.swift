@@ -1,5 +1,4 @@
 import CasePaths
-import Combine
 import CombineFeedback
 import CombineFeedbackTest
 import Foundation
@@ -57,10 +56,6 @@ private actor DefaultActorGate {
 @MainActor
 private func mainActorPing() {}
 
-
-// The machines are built in nonisolated functions on purpose. An effect closure that is formed
-// inside a `@MainActor` test inherits `@MainActor` and hops to the main actor, which the test
-// holds. See `test_an_effect_closure_formed_on_the_MainActor_hops_to_it`.
 
 private func echoMachine(gate: DefaultActorGate? = nil) -> some StateMachine<EffectState, EffectEvent> {
   Machine {
@@ -166,6 +161,25 @@ final class TestEffectExecutorTests: XCTestCase {
     _ = task
   }
 
+  func test_the_default_order_runs_the_jobs_in_the_order_they_became_ready() {
+    XCTAssertEqual(orderOfEightTasks(on: TestEffectExecutor()), Array(0 ..< 8))
+    XCTAssertEqual(orderOfEightTasks(on: TestEffectExecutor(order: .fifo)), Array(0 ..< 8))
+  }
+
+  func test_a_seeded_order_runs_every_job_once_and_repeats_for_the_same_seed() {
+    for seed in UInt64(1) ... 20 {
+      let order = orderOfEightTasks(on: TestEffectExecutor(order: .seeded(seed)))
+      XCTAssertEqual(order.sorted(), Array(0 ..< 8), "seed \(seed)")
+      XCTAssertEqual(order, orderOfEightTasks(on: TestEffectExecutor(order: .seeded(seed))), "seed \(seed)")
+    }
+  }
+
+  func test_seeds_give_orders_other_than_fifo() {
+    let orders = Set((UInt64(1) ... 20).map { orderOfEightTasks(on: TestEffectExecutor(order: .seeded($0))) })
+    XCTAssertGreaterThan(orders.count, 10)
+    XCTAssertFalse(orders.contains(Array(0 ..< 8)))
+  }
+
   func test_runCurrent_runs_jobs_that_other_jobs_queue() {
     let executor = TestEffectExecutor()
     let progress = Progress()
@@ -234,15 +248,36 @@ final class TestEffectExecutorTests: XCTestCase {
     XCTAssertEqual(progress.value, ["after main actor"])
   }
 
-  /// A closure formed in a `@MainActor` context is main-actor isolated, so the effect leaves
-  /// the executor. This is the same hop as a `@MainActor` step inside an effect.
-  func test_an_effect_closure_formed_on_the_MainActor_hops_to_it() async {
+  /// An effect closure is `@Sendable`, so it does not take the isolation of the code that forms
+  /// it. A closure formed in this `@MainActor` test runs on the effect executor.
+  func test_an_effect_closure_formed_on_the_MainActor_stays_on_the_executor() {
     let executor = TestEffectExecutor()
     let store = Store(
       initial: EffectState(),
       machine: Machine {
         effectReducer()
         OnChange<EffectState, EffectEvent, String>(of: \.request) { request async in
+          .response(request)
+        }
+      },
+      effects: executor
+    )
+
+    store.send(event: .setRequest("a"))
+    executor.runCurrent()
+
+    XCTAssertEqual(store.state.responses, ["a"])
+  }
+
+  /// An effect that needs the main actor says so in its closure. It then leaves the executor.
+  /// This is the same hop as a `@MainActor` step inside an effect.
+  func test_an_effect_closure_marked_MainActor_hops_to_it() async {
+    let executor = TestEffectExecutor()
+    let store = Store(
+      initial: EffectState(),
+      machine: Machine {
+        effectReducer()
+        OnChange<EffectState, EffectEvent, String>(of: \.request) { @MainActor request async in
           .response(request)
         }
       },
@@ -300,12 +335,15 @@ final class TestEffectExecutorTests: XCTestCase {
     )
 
     store.send(event: .setRequest("a"))
-    let deadline = Date().addingTimeInterval(2)
-    while store.state.responses.isEmpty, Date() < deadline {
-      await Task.yield()
+    // The effect runs on another thread, so the test waits for the state that holds its
+    // response. No clock is part of the wait.
+    var responses: [String] = []
+    for await state in store.states where !state.responses.isEmpty {
+      responses = state.responses
+      break
     }
 
-    XCTAssertEqual(store.state.responses, ["a"])
+    XCTAssertEqual(responses, ["a"])
   }
 
   func test_latest_wins_drops_the_output_of_the_cancelled_effect() async {
@@ -422,7 +460,7 @@ final class TestEffectExecutorTests: XCTestCase {
 
     store.send(.setRequest("a"))
     XCTAssertEqual(store.state.responses, [])
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(store.state.responses, ["a"])
   }
 
@@ -436,7 +474,7 @@ final class TestEffectExecutorTests: XCTestCase {
 
     store.send(.setRequest("a"))
     XCTAssertEqual(progress.value, [])
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(progress.value, ["a"])
   }
 
@@ -453,11 +491,21 @@ final class TestEffectExecutorTests: XCTestCase {
     )
 
     store.send(.setRequest("a"))
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(progress.value, [], "the main actor step is still queued behind the test")
 
     await Task.yield()
-    await store.runCurrent()
+    store.runCurrent()
     XCTAssertEqual(progress.value, ["a"])
   }
+}
+
+/// Starts eight tasks on `executor` and returns the order in which `runCurrent()` runs them.
+private func orderOfEightTasks(on executor: TestEffectExecutor) -> [Int] {
+  let order = LockedArray<Int>()
+  for index in 0 ..< 8 {
+    Task(executorPreference: executor) { order.append(index) }
+  }
+  executor.runCurrent()
+  return order.values
 }

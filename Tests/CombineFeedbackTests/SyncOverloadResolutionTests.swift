@@ -1,5 +1,4 @@
 import CasePaths
-import Combine
 import CombineFeedback
 import CombineFeedbackTest
 import XCTest
@@ -12,7 +11,7 @@ private enum SyncCheckEvent: Equatable, Sendable {
 }
 
 private struct SyncEventCheckMachine: StateMachine {
-  struct State: Equatable {
+  struct State: Equatable, Sendable {
     var logged: [Int] = []
   }
 
@@ -34,7 +33,7 @@ private struct SyncEventCheckMachine: StateMachine {
 }
 
 private struct SyncPayloadCheckMachine: StateMachine {
-  struct State: Equatable {
+  struct State: Equatable, Sendable {
     var logged: [Int] = []
   }
 
@@ -63,7 +62,7 @@ private struct SyncPayloadCheckMachine: StateMachine {
 }
 
 private struct SyncChangeCheckMachine: StateMachine {
-  struct State: Equatable {
+  struct State: Equatable, Sendable {
     var page = 0
     var logged: [Int] = []
   }
@@ -94,49 +93,41 @@ private struct SyncChangeCheckMachine: StateMachine {
   }
 }
 
+// The tests read the state right after `send`, and never call `runCurrent()`. Only the
+// synchronous form makes its event inside the drain, so a closure that binds to the async
+// form fails these tests.
 @MainActor
 final class SyncOverloadResolutionTests: XCTestCase {
-  func testSyncVoidEventClosureResolvesAndRuns() async {
+  func testSyncVoidEventClosureResolvesAndRuns() {
     let store = TestStore(initial: SyncEventCheckMachine.State(), machine: SyncEventCheckMachine())
 
     store.send(.start)
-    await store.wait { $0.logged == [42] }
 
     XCTAssertEqual(store.state.logged, [42])
   }
 
-  func testSyncPayloadEventClosureResolvesAndRuns() async {
+  func testSyncPayloadEventClosureResolvesAndRuns() {
     let store = TestStore(
       initial: SyncPayloadCheckMachine.State(),
       machine: SyncPayloadCheckMachine()
     )
 
     store.send(.setPage(21))
-    await store.wait { $0.logged == [42] }
 
     XCTAssertEqual(store.state.logged, [42])
   }
 
-  func testSyncChangeClosureResolvesAndRuns() async {
+  func testSyncChangeClosureResolvesAndRuns() {
     let store = TestStore(
       initial: SyncChangeCheckMachine.State(),
       machine: SyncChangeCheckMachine()
     )
 
     store.send(.start)
-    await store.wait { $0.logged == [0] }
     XCTAssertEqual(store.state.logged, [0])
 
     store.send(.setPage(3))
-    await store.wait { $0.logged == [0, 3] }
     XCTAssertEqual(store.state.logged, [0, 3])
-  }
-
-  func testPublisherClosureStillBindsToPublisherOverload() {
-    let machine = OnEvent<Void, SyncCheckEvent, Int>(\.logPage) { (value: Int) -> Just<SyncCheckEvent> in
-      Just(.logPage(value))
-    }
-    _ = machine._resolve()
   }
 
   func testAsyncClosureStillResolves() {

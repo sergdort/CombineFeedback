@@ -1,13 +1,12 @@
 import CasePaths
-import Combine
 import CombineFeedback
 import Testing
 
-// `Store`'s thread-safety is a compile-time contract: a `Store` is `Sendable`
-// exactly when its state and events are. These tests pair compile-time coverage
-// — declarations that stop compiling if the conformance or its `where` clause
-// regresses — with deterministic runtime coverage of sending and observing from
-// isolation domains other than the one that created the store.
+// `Store`'s thread-safety is a compile-time contract: state and events must be
+// `Sendable`, so every `Store` is `Sendable`. These tests pair compile-time
+// coverage (declarations that stop compiling if the conformance regresses) with
+// deterministic runtime coverage of sending and observing from isolation domains
+// other than the one that created the store.
 
 // MARK: - Machines under test
 
@@ -46,31 +45,6 @@ private struct Outer: StateMachine {
   var body: some StateMachine<State, Event> {
     Scope(state: \.child, event: \.child) {
       Counter()
-    }
-  }
-}
-
-/// Classes never conform to `Sendable` implicitly, so this keeps the state and
-/// events of `ReferenceMachine` non-`Sendable`.
-private final class ReferenceCounter {
-  var count = 0
-}
-
-private struct ReferenceMachine: StateMachine {
-  struct State {
-    var counter = ReferenceCounter()
-  }
-
-  enum Event {
-    case apply(ReferenceCounter)
-  }
-
-  @StateMachineBuilder<State, Event>
-  var body: some StateMachine<State, Event> {
-    Reducer<State, Event> { state, event in
-      switch event {
-      case let .apply(counter): state.counter = counter
-      }
     }
   }
 }
@@ -153,22 +127,6 @@ struct StoreSendableTests {
     #expect(subclass.state.count == 1)
   }
 
-  /// The conformance is conditional, not blanket: a `Store` over non-`Sendable`
-  /// state and events still constructs, sends and reduces. That is what keeps
-  /// the constraint honest — a store that cannot safely cross threads is simply
-  /// not `Sendable`, and using one where `Sendable` is required is a compile
-  /// error rather than a silencer.
-  @Test func storesOverNonSendableStateAndEventsStillRun() {
-    let store = Store(initial: ReferenceMachine.State(), machine: ReferenceMachine())
-    let replacement = ReferenceCounter()
-    replacement.count = 3
-
-    store.send(event: .apply(replacement))
-
-    #expect(store.state.counter === replacement)
-    #expect(store.state.counter.count == 3)
-  }
-
   // MARK: - Cross-isolation send
 
   @Test func sendFromDetachedTaskAppliesAndIsVisibleToTheCaller() async {
@@ -203,20 +161,20 @@ struct StoreSendableTests {
   }
 
   /// Concurrent sends from many tasks are serialised by the loop: every event
-  /// is reduced exactly once, and every state is published exactly once (the
+  /// is reduced exactly once, and every state is observed exactly once (the
   /// initial state plus one per event). The recorded set of states is therefore
   /// deterministic even though the interleaving is not.
   @Test func concurrentSendsFromManyTasksAreSerializedWithoutDroppingEvents() async {
     let store = Store(initial: Counter.State(), machine: Counter())
     let states = LockedArray<Int>()
-    let cancellable = store.publisher.sink { states.append($0.count) }
+    let observation = store.observe { states.append($0.count) }
 
     await withTaskGroup(of: Void.self) { group in
       for _ in 0 ..< 50 {
         group.addTask { store.send(event: .increment) }
       }
     }
-    cancellable.cancel()
+    observation.cancel()
 
     #expect(states.values.first == 0)
     #expect(states.values.count == 51)
@@ -231,10 +189,10 @@ struct StoreSendableTests {
 
     let observed = await Task.detached { () -> [Int] in
       let states = LockedArray<Int>()
-      let cancellable = store.publisher.sink { states.append($0.count) }
+      let observation = store.observe { states.append($0.count) }
       store.send(event: .increment)
       store.send(event: .add(2))
-      cancellable.cancel()
+      observation.cancel()
       return states.values
     }.value
 
@@ -251,9 +209,9 @@ struct StoreSendableTests {
 
     let observed = await Task.detached { () -> [Int] in
       let states = LockedArray<Int>()
-      let cancellable = scoped.publisher.sink { states.append($0.count) }
+      let observation = scoped.observe { states.append($0.count) }
       scoped.send(event: .add(4))
-      cancellable.cancel()
+      observation.cancel()
       return states.values
     }.value
 

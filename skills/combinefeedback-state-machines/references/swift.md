@@ -6,7 +6,7 @@ the Swift code for it. Headings match the headings in `SKILL.md`.
 ## Primitives
 
 Swift names for the primitives in the `SKILL.md` table: `StateMachine`, `Reducer`,
-`OnChange`, `OnEvent`, `OnChangeConflated`, `OnEventMerged`, `SideEffect`, `OnStoreStart`, `Feedback.custom`, `Scope`, and `IfLet`. A reducer is
+`OnChange`, `OnEvent`, `OnChangeConflated`, `OnEventMerged`, `SideEffect`, `OnStoreStart`, `Scope`, and `IfLet`. A reducer is
 usually `(inout State, Event) -> Void`.
 
 ## Make Impossible States Unrepresentable
@@ -79,7 +79,6 @@ Inline in the drain, before an idle store's `send` returns:
 | --- | --- |
 | `SideEffect(synchronous:)` | `SideEffect(synchronous: { state, event in player.stop() })` |
 | `OnChange` or `OnEvent` with a closure that returns an `Event` | `OnChange(of: \.command) { command in run(command); return .commandIssued }` |
-| `OnChange` or `OnEvent` with a closure that returns a synchronous publisher | `Just(event)`, `Empty()` |
 
 Later, from a `Task`: every `async` closure form, the `AsyncSequence` forms, and
 `SideEffect` with an `async` closure. A new value of an `OnChange` projection cancels the

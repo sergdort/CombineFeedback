@@ -1,17 +1,12 @@
-import Foundation
-
-/// Starts an `AsyncSequence` when this feedback is subscribed.
+/// Starts an `AsyncSequence` when the store starts, and sends its elements as events.
 ///
-/// The sequence is subscribed to once per feedback subscription. A finite
-/// sequence is one-shot: completion does not restart it after later state
-/// updates. Cancelling the feedback subscription cancels iteration and removes
-/// events already queued by this effect.
+/// The sequence is built once per start of the feedback. A finite sequence is one-shot: its end
+/// does not start it again after later state updates. When the store ends, the iteration is
+/// cancelled and the events that this effect queued are dropped.
 ///
-/// In optional `IfLet` or case-based `Scope` composition, tearing down and
-/// re-entering the child feedback creates a new feedback subscription and thus
-/// a new sequence subscription.
-@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
-public struct OnStoreStart<State, Event, Sequence: AsyncSequence & Sendable>: StateMachine
+/// In optional `IfLet` or case-based `Scope` composition, the feedback is cancelled when the
+/// child goes away and starts again, with a new sequence, when the child comes back.
+public struct OnStoreStart<State: Sendable, Event: Sendable, Sequence: AsyncSequence & Sendable>: StateMachine
   where Sequence.Element == Event,
   Sequence.Failure == Never
 {
@@ -19,7 +14,7 @@ public struct OnStoreStart<State, Event, Sequence: AsyncSequence & Sendable>: St
 
   private let onChange: OnChange<State, Event, Bool>
 
-  public init(_ sequence: @escaping () -> Sequence) {
+  public init(_ sequence: @escaping @Sendable () -> Sequence) {
     onChange = OnChange(of: { _ in true }) { _ in
       sequence()
     }

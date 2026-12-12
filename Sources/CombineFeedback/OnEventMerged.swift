@@ -1,5 +1,4 @@
 import CasePaths
-import Combine
 
 /// Runs an effect for every event of one case. The effects run at the same time.
 ///
@@ -8,62 +7,46 @@ import Combine
 ///
 /// - Every matching event starts its effect at once. No effect is cancelled or dropped.
 /// - Every effect's output is delivered, in the order the effects end.
-/// - When the system ends, the running effects are cancelled.
+/// - When the store ends, or the `IfLet` or `Scope` child that holds the feedback goes away, the
+///   loop cancels the running effects and drops their output. The cancel is synchronous: it
+///   happens inside the loop, before that `send` returns.
 ///
 /// ``OnEvent`` is latest-wins: a new matching event cancels the running effect. Pick the type by
 /// the run policy the effect needs.
-public struct OnEventMerged<State, Event, Payload>: StateMachine {
+public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Payload: Sendable>: StateMachine {
   public typealias Body = Never
 
   private let feedback: Feedback<State, Event>
 
-  public init<Effect: Publisher>(
-    _ eventCasePath: CaseKeyPath<Event, Payload>,
-    _ effect: @escaping (Payload) -> Effect
-  ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
-    self.init(eventCasePath, output: { payload, _ in effect(payload) })
-  }
-
-  /// Builds the effect with the loop's output, so an async effect can start on the store's
-  /// effect executor.
-  init<Effect: Publisher>(
-    _ eventCasePath: CaseKeyPath<Event, Payload>,
-    output makeEffect: @escaping (Payload, FeedbackOutput<Event>) -> Effect
-  ) where Event: CasePathable, Effect.Output == Event, Effect.Failure == Never {
-    self.feedback = Feedback.custom { input, output in
-      input.events
-        .compactMap { $0[case: eventCasePath] }
-        .flatMap { makeEffect($0, output).enqueue(to: output) }
-    }
-  }
-
-  public init<Effect: Publisher>(
-    _ eventCasePath: CaseKeyPath<Event, Void>,
-    _ effect: @escaping () -> Effect
-  ) where Event: CasePathable, Payload == Void, Effect.Output == Event, Effect.Failure == Never {
-    self.init(eventCasePath) { _ in effect() }
-  }
-
-  /// Every matching event starts its own task, and none is cancelled. See ``OnEventMerged``.
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
-    _ effect: @escaping (Payload) async -> Event
-  ) where Event: CasePathable {
-    self.init(eventCasePath, output: { payload, output in
-      TaskPublisher(executor: output.effectExecutor) { await effect(payload) }
-    })
+    _ effect: @escaping @Sendable (Payload) async -> Event
+  ) {
+    feedback = .merged(events: Feedback.events(on: eventCasePath), effect: EffectRun.async(effect))
   }
 
-  /// Every matching event starts its own task, and none is cancelled. See ``OnEventMerged``.
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
   public init(
     _ eventCasePath: CaseKeyPath<Event, Void>,
-    _ effect: @escaping () async -> Event
-  ) where Event: CasePathable, Payload == Void {
-    self.init(eventCasePath, output: { _, output in
-      TaskPublisher(executor: output.effectExecutor) { await effect() }
-    })
+    _ effect: @escaping @Sendable () async -> Event
+  ) where Payload == Void {
+    self.init(eventCasePath) { _ in await effect() }
+  }
+
+  /// Runs the effect only for the events that `isAccepted` approves.
+  ///
+  /// Use it when the reducer decides which commands it accepts, for example one command at a time
+  /// for each package. `isAccepted` gets the state after the reduction of the event, and the
+  /// payload of the event. It runs in the loop, so it must be short and must not block. An event
+  /// that it rejects starts no effect.
+  public init(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    where isAccepted: @escaping @Sendable (State, Payload) -> Bool,
+    _ effect: @escaping @Sendable (Payload) async -> Event
+  ) {
+    feedback = .merged(
+      events: Feedback.events(on: eventCasePath, where: isAccepted),
+      effect: EffectRun.async(effect)
+    )
   }
 
   public func _resolve() -> ResolvedMachine<State, Event> {

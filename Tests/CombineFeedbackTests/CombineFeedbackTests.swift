@@ -1,407 +1,282 @@
 import CasePaths
-import Combine
-@testable import CombineFeedback
+import CombineFeedback
+import CombineFeedbackTest
 import XCTest
 
+/// Effects run on a `TestEffectExecutor`, so each test decides when they run and reads the
+/// state right after `effects.runCurrent()`.
 final class CombineFeedbackTests: XCTestCase {
-  private var cancellable: Cancellable!
-  private var bag: Set<AnyCancellable> = []
+  private let effects = TestEffectExecutor()
+  private var observation: StoreObservation?
 
   override func tearDown() {
-    cancellable?.cancel()
-    cancellable = nil
-    bag = []
+    observation = nil
     super.tearDown()
   }
 
-  func test_emits_initial() {
-    var result = [String]()
-
-    let system = Publishers.system(
-      initial: "initial",
-      machine: Machine<String, String> {
-        Reducer { (state: inout String, event: String) in
-          state = state + event
-        }
-      }
-    )
-
-    cancellable = system.sink {
-      result.append($0)
-    }
-
-    XCTAssertEqual(result, ["initial"])
-  }
+  // MARK: OnChange
 
   func test_onChange_fires_for_initial_projected_value() {
-    var result: [String] = []
-
-    let system = Publishers.system(
+    let store = Store(
       initial: State(request: "a", values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          switch event {
-          case let .response(value):
-            state.values.append(value)
-          case let .setRequest(request):
-            state.request = request
-          case .noop:
-            break
-          }
+        requestReducer
+        OnChange<State, Event, String>(of: \.request) { request async in
+          .response(request)
         }
-
-        OnChange<State, Event, String>(of: \.request) { request in
-          Just(Event.response(request))
-        }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.output(in: 0...1).sink { state in
-      result = state.values
-    }
+    effects.runCurrent()
 
-    XCTAssertEqual(result, ["a"])
+    XCTAssertEqual(store.state.values, ["a"])
   }
 
   func test_onChange_skips_repeated_projected_values() {
-    let input = PassthroughSubject<Event, Never>()
-    var result: [String] = []
-
-    let system = Publishers.system(
+    let store = Store(
       initial: State(request: "a", values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          switch event {
-          case let .response(value): state.values.append(value)
-          case let .setRequest(request): state.request = request
-          case .noop: break
-          }
+        requestReducer
+        OnChange<State, Event, String>(of: \.request) { request async in
+          .response(request)
         }
-
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        OnChange<State, Event, String>(of: \.request) { request in
-          Just(Event.response(request))
-        }
-      }
+      },
+      effects: effects
     )
+    effects.runCurrent()
 
-    cancellable = system.sink { state in
-      result = state.values
-    }
+    store.send(event: .setRequest("a"))
+    effects.runCurrent()
+    XCTAssertEqual(store.state.values, ["a"])
 
-    input.send(.setRequest("a"))
-    input.send(.setRequest("b"))
-
-    XCTAssertEqual(result, ["a", "b"])
+    store.send(event: .setRequest("b"))
+    effects.runCurrent()
+    XCTAssertEqual(store.state.values, ["a", "b"])
   }
 
-  func test_onChange_cancels_queued_events_from_previous_value() {
-    var result: [String] = []
-
-    let system = Publishers.system(
+  /// The "a" effect replaces its own value. Everything it sends after that is dropped.
+  func test_onChange_drops_later_events_of_the_effect_for_a_previous_value() {
+    let store = Store(
       initial: State(request: "a", values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          switch event {
-          case let .setRequest(request): state.request = request
-          case let .response(value): state.values.append(value)
-          case .noop: break
-          }
-        }
-
+        requestReducer
         OnChange<State, Event, String>(of: \.request) { request in
-          request == "a"
-            ? PendingOutputPublisher([Event.setRequest("b"), .response("stale")])
-            : PendingOutputPublisher([])
+          ArrayAsyncSequence<Event>(request == "a" ? [.setRequest("b"), .response("stale")] : [])
         }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { state in
-      result = state.values
+    effects.runCurrent()
+
+    XCTAssertEqual(store.state, State(request: "b", values: []))
+  }
+
+  /// The "a" effect runs while the drain is busy with `setRequest("b")`, so its output waits in
+  /// the queue. The lane then replaces the "a" run, and the queued output must go with it.
+  func test_onChange_drops_queued_events_of_the_effect_for_a_previous_value() {
+    let effects = effects
+    let store = Store(
+      initial: State(request: "a", values: []),
+      machine: Machine<State, Event> {
+        requestReducer
+        OnChange<State, Event, String>(of: \.request) { request async in
+          .response(request)
+        }
+      },
+      effects: effects
+    )
+    // An observer sees each state before the lanes see it. This observer runs the waiting "a"
+    // effect inside the drain, once, at the moment the request changes to "b".
+    let runs = LockedCounter()
+    observation = store.observe { state in
+      if state.request == "b", runs.increment() == 1 {
+        effects.runCurrent()
+      }
     }
 
-    XCTAssertEqual(result, [])
+    store.send(event: .setRequest("b"))
+    XCTAssertEqual(store.state.values, [], "the queued output of the replaced effect is dropped")
+
+    effects.runCurrent()
+    XCTAssertEqual(store.state.values, ["b"])
   }
 
   func test_optional_onChange_suppresses_nil() {
-    var result: [String] = []
-
-    let system = Publishers.system(
+    let calls = LockedCounter()
+    let store = Store(
       initial: State(request: nil, values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          switch event {
-          case let .response(value): state.values.append(value)
-          case let .setRequest(request): state.request = request
-          case .noop: break
-          }
+        requestReducer
+        OnChange<State, Event, String>(of: \.request) { request async in
+          _ = calls.increment()
+          return .response(request)
         }
-
-        OnChange<State, Event, String>(of: \.request) { request in
-          Just(Event.response(request))
-        }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { state in
-      result = state.values
-    }
+    effects.runCurrent()
 
-    XCTAssertEqual(result, [])
+    XCTAssertEqual(calls.value, 0)
+    XCTAssertEqual(store.state.values, [])
   }
 
   func test_optional_onChange_cancels_active_work_when_projection_becomes_nil() {
-    var result: [String] = []
-
-    let system = Publishers.system(
+    let store = Store(
       initial: State(request: "a", values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          switch event {
-          case let .setRequest(request): state.request = request
-          case let .response(value): state.values.append(value)
-          case .noop: break
-          }
-        }
-
+        requestReducer
         OnChange<State, Event, String>(of: \.request) { _ in
-          PendingOutputPublisher([Event.setRequest(nil), .response("stale")])
+          ArrayAsyncSequence<Event>([.setRequest(nil), .response("stale")])
         }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { state in
-      result = state.values
-    }
+    effects.runCurrent()
 
-    XCTAssertEqual(result, [])
+    XCTAssertEqual(store.state, State(request: nil, values: []))
   }
 
-  func test_onEvent_matches_case_path_payload() {
-    let input = PassthroughSubject<Event, Never>()
-    var result: [String] = []
+  // MARK: OnEvent
 
-    let system = Publishers.system(
+  func test_onEvent_matches_case_path_payload() {
+    let store = Store(
       initial: State(request: nil, values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          if case let .response(value) = event {
-            state.values.append(value)
-          }
+        requestReducer
+        OnEvent<State, Event, String?>(\.setRequest) { request async in
+          .response(request ?? "nil")
         }
-
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        OnEvent<State, Event, String?>(\.setRequest) { request in
-          Just(Event.response(request ?? "nil"))
-        }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { state in
-      result = state.values
-    }
+    store.send(event: .noop)
+    effects.runCurrent()
+    XCTAssertEqual(store.state.values, [])
 
-    input.send(.noop)
-    input.send(.setRequest("a"))
-
-    XCTAssertEqual(result, ["a"])
+    store.send(event: .setRequest("a"))
+    effects.runCurrent()
+    XCTAssertEqual(store.state.values, ["a"])
   }
 
   func test_onEvent_no_payload_convenience_matches_void_case_path() {
-    let input = PassthroughSubject<Event, Never>()
-    var result: [String] = []
-
-    let system = Publishers.system(
+    let store = Store(
       initial: State(request: nil, values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          if case let .response(value) = event {
-            state.values.append(value)
-          }
+        requestReducer
+        OnEvent<State, Event, Void>(\.noop) { () async in
+          .response("retried")
         }
-
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        OnEvent<State, Event, Void>(\.noop) {
-          Just(Event.response("retried"))
-        }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { state in
-      result = state.values
-    }
-    input.send(.noop)
+    store.send(event: .noop)
+    effects.runCurrent()
 
-    XCTAssertEqual(result, ["retried"])
+    XCTAssertEqual(store.state.values, ["retried"])
   }
 
   func test_onEvent_non_matching_events_do_not_cancel_in_flight_work() {
-    let input = PassthroughSubject<Event, Never>()
-    let effect = ManualPublisher<Event>()
-
-    let system = Publishers.system(
+    let effect = EndlessEffect()
+    let store = Store(
       initial: State(request: nil, values: []),
       machine: Machine<State, Event> {
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
+        OnEvent<State, Event, String?>(\.setRequest) { _ async in
+          await effect.run()
+          return .noop
         }
-
-        OnEvent<State, Event, String?>(\.setRequest) { _ in
-          effect
-        }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { _ in }
-    input.send(.setRequest("a"))
-    input.send(.noop)
+    store.send(event: .setRequest("a"))
+    effects.runCurrent()
+    store.send(event: .noop)
+    effects.runCurrent()
+    XCTAssertEqual(effect.starts.value, 1)
+    XCTAssertEqual(effect.cancels.value, 0)
 
-    XCTAssertEqual(effect.cancelCount, 0)
-
-    input.send(.setRequest("b"))
-
-    XCTAssertEqual(effect.cancelCount, 1)
+    store.send(event: .setRequest("b"))
+    effects.runCurrent()
+    XCTAssertEqual(effect.starts.value, 2)
+    XCTAssertEqual(effect.cancels.value, 1)
   }
 
   func test_onEvent_latest_wins_is_scoped_to_each_lane() {
-    let input = PassthroughSubject<Event, Never>()
-    let firstLane = ManualPublisher<Event>()
-    let secondLane = ManualPublisher<Event>()
-
-    let system = Publishers.system(
+    let firstLane = EndlessEffect()
+    let secondLane = EndlessEffect()
+    let store = Store(
       initial: State(request: nil, values: []),
       machine: Machine<State, Event> {
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
+        OnEvent<State, Event, String?>(\.setRequest) { _ async in
+          await firstLane.run()
+          return .noop
         }
 
-        OnEvent<State, Event, String?>(\.setRequest) { _ in
-          firstLane
+        OnEvent<State, Event, String?>(\.setRequest) { _ async in
+          await secondLane.run()
+          return .noop
         }
-
-        OnEvent<State, Event, String?>(\.setRequest) { _ in
-          secondLane
-        }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.sink { _ in }
-    input.send(.setRequest("a"))
+    store.send(event: .setRequest("a"))
+    effects.runCurrent()
+    XCTAssertEqual(firstLane.starts.value, 1)
+    XCTAssertEqual(secondLane.starts.value, 1)
+    XCTAssertEqual(firstLane.cancels.value, 0)
+    XCTAssertEqual(secondLane.cancels.value, 0)
 
-    XCTAssertEqual(firstLane.cancelCount, 0)
-    XCTAssertEqual(secondLane.cancelCount, 0)
-
-    input.send(.setRequest("b"))
-
-    XCTAssertEqual(firstLane.cancelCount, 1)
-    XCTAssertEqual(secondLane.cancelCount, 1)
+    store.send(event: .setRequest("b"))
+    effects.runCurrent()
+    XCTAssertEqual(firstLane.cancels.value, 1)
+    XCTAssertEqual(secondLane.cancels.value, 1)
   }
+
+  func test_onEvent_asyncSequence_effect_emits_events() {
+    let store = Store(
+      initial: State(request: nil, values: []),
+      machine: Machine<State, Event> {
+        requestReducer
+        OnEvent<State, Event, String?>(\.setRequest) { request in
+          ArrayAsyncSequence<Event>([.response(request ?? "nil"), .response("done")])
+        }
+      },
+      effects: effects
+    )
+
+    store.send(event: .setRequest("a"))
+    effects.runCurrent()
+
+    XCTAssertEqual(store.state.values, ["a", "done"])
+  }
+
+  // MARK: Loop
 
   func test_every_accepted_event_emits_state_even_when_unchanged() {
-    let input = PassthroughSubject<Event, Never>()
-    var observed: [State] = []
-
-    let system = Publishers.system(
+    let observed = LockedArray<State>()
+    let store = Store(
       initial: State(request: nil, values: []),
-      machine: Machine<State, Event> {
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-      }
+      machine: Machine<State, Event> {}
     )
+    observation = store.observe { observed.append($0) }
 
-    cancellable = system.sink { observed.append($0) }
-    input.send(.noop)
+    store.send(event: .noop)
 
-    XCTAssertEqual(observed, [State(request: nil, values: []), State(request: nil, values: [])])
-  }
-
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-  func test_sideEffect_runs_after_reducer_for_real_events_only() {
-    let input = PassthroughSubject<Event, Never>()
-    let expectation = expectation(description: "side effect observes event")
-    let observed = LockedArray<(String?, Event)>()
-
-    let system = Publishers.system(
-      initial: State(request: nil, values: []),
-      machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          if case let .setRequest(request) = event {
-            state.request = request
-          }
-        }
-
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        SideEffect<State, Event> { state, event in
-          observed.append((state.request, event))
-          expectation.fulfill()
-        }
-      }
-    )
-
-    cancellable = system.sink { _ in }
-    input.send(.setRequest("a"))
-
-    wait(for: [expectation], timeout: 1)
-    XCTAssertEqual(observed.values.count, 1)
-    XCTAssertEqual(observed.values.first?.0, "a")
-  }
-
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-  func test_sideEffect_does_not_cancel_previous_event_work() {
-    let input = PassthroughSubject<Event, Never>()
-    let firstStarted = expectation(description: "first side effect started")
-    let secondStarted = expectation(description: "second side effect started")
-    let release = AsyncGate()
-    let counter = LockedCounter()
-
-    let system = Publishers.system(
-      initial: State(request: nil, values: []),
-      machine: Machine<State, Event> {
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        SideEffect<State, Event> { _, _ in
-          let count = counter.increment()
-          if count == 1 { firstStarted.fulfill() }
-          if count == 2 { secondStarted.fulfill() }
-          await release.wait()
-        }
-      }
-    )
-
-    cancellable = system.sink { _ in }
-    input.send(.noop)
-    input.send(.noop)
-
-    wait(for: [firstStarted, secondStarted], timeout: 1)
-    XCTAssertEqual(counter.value, 2)
-    Task { await release.open() }
+    XCTAssertEqual(observed.values, [State(request: nil, values: []), State(request: nil, values: [])])
   }
 
   func test_store_runtime_accepts_complete_machine() {
     let store = Store(
       initial: State(request: nil, values: []),
       machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          if case let .setRequest(request) = event {
-            state.request = request
-          }
-        }
+        requestReducer
       }
     )
 
@@ -410,90 +285,103 @@ final class CombineFeedbackTests: XCTestCase {
     XCTAssertEqual(store.state.request, "a")
   }
 
-  func test_scope_composes_child_reducer_and_feedback() {
-    var result: [String] = []
+  // MARK: SideEffect
 
-    let system = Publishers.system(
-      initial: ParentState(child: ChildState(value: "a")),
-      machine: Machine<ParentState, ParentEvent> {
-        Scope(
-          state: \.child,
-          event: \.child
-        ) {
-          Machine<ChildState, ChildEvent> {
-            Reducer { (state: inout ChildState, event: ChildEvent) in
-              if case let .set(value) = event {
-                state.value = value
-              }
-            }
-
-            OnChange<ChildState, ChildEvent, String>(of: \.value) { value in
-              Just(ChildEvent.set(value + "!"))
-            }
-          }
+  func test_sideEffect_runs_after_reducer_for_real_events_only() {
+    let observed = LockedArray<String?>()
+    let store = Store(
+      initial: State(request: nil, values: []),
+      machine: Machine<State, Event> {
+        requestReducer
+        SideEffect<State, Event> { state, _ in
+          observed.append(state.request)
         }
-      }
+      },
+      effects: effects
     )
 
-    cancellable = system.output(in: 0...1).sink { state in
-      result.append(state.child.value)
-    }
+    effects.runCurrent()
+    XCTAssertEqual(observed.values, [], "the initial state is not an event")
 
-    XCTAssertEqual(result, ["a", "a!"])
+    store.send(event: .setRequest("a"))
+    effects.runCurrent()
+    XCTAssertEqual(observed.values, ["a"])
+  }
+
+  func test_sideEffect_does_not_cancel_previous_event_work() {
+    let effect = EndlessEffect()
+    let store = Store(
+      initial: State(request: nil, values: []),
+      machine: Machine<State, Event> {
+        SideEffect<State, Event> { _, _ in
+          await effect.run()
+        }
+      },
+      effects: effects
+    )
+
+    store.send(event: .noop)
+    effects.runCurrent()
+    store.send(event: .noop)
+    effects.runCurrent()
+
+    XCTAssertEqual(effect.starts.value, 2)
+    XCTAssertEqual(effect.cancels.value, 0)
+  }
+
+  // MARK: Scope
+
+  func test_scope_composes_child_reducer_and_feedback() {
+    let observed = LockedArray<String>()
+    let store = Store(
+      initial: ParentState(child: ChildState(value: "a")),
+      machine: Machine<ParentState, ParentEvent> {
+        Scope(state: \.child, event: \.child) {
+          Machine<ChildState, ChildEvent> {
+            childReducer
+            addsOneMark
+          }
+        }
+      },
+      effects: effects
+    )
+    observation = store.observe { observed.append($0.child.value) }
+
+    effects.runCurrent()
+
+    XCTAssertEqual(observed.values, ["a", "a!"])
   }
 
   func test_scope_composes_case_path_child_reducer_and_feedback() {
-    var result: [String?] = []
-
-    let system = Publishers.system(
+    let observed = LockedArray<String?>()
+    let store = Store(
       initial: SwitchParentState.child(ChildState(value: "a")),
       machine: Machine<SwitchParentState, ParentEvent> {
-        Scope(
-          state: \.child,
-          event: \.child
-        ) {
+        Scope(state: \.child, event: \.child) {
           Machine<ChildState, ChildEvent> {
-            Reducer { (state: inout ChildState, event: ChildEvent) in
-              if case let .set(value) = event {
-                state.value = value
-              }
-            }
-
-            OnChange<ChildState, ChildEvent, String>(of: \.value) { value in
-              Just(ChildEvent.set(value + "!"))
-            }
+            childReducer
+            addsOneMark
           }
         }
-      }
+      },
+      effects: effects
     )
+    observation = store.observe { observed.append($0[case: \.child]?.value) }
 
-    cancellable = system.output(in: 0...1).sink { state in
-      result.append(state[case: \.child]?.value)
-    }
+    effects.runCurrent()
 
-    XCTAssertEqual(result, ["a", "a!"])
+    XCTAssertEqual(observed.values, ["a", "a!"])
   }
 
-  func test_case_path_scope_cancels_queued_child_output_when_parent_leaves_case() {
-    var result: [String?] = []
-
-    let system = Publishers.system(
+  func test_case_path_scope_drops_later_child_output_when_parent_leaves_case() {
+    let observed = LockedArray<String?>()
+    let store = Store(
       initial: SwitchParentState.child(ChildState(value: "a")),
       machine: Machine<SwitchParentState, ParentEvent> {
-        Scope(
-          state: \.child,
-          event: \.child
-        ) {
+        Scope(state: \.child, event: \.child) {
           Machine<ChildState, ChildEvent> {
-            Reducer { (state: inout ChildState, event: ChildEvent) in
-              if case let .set(value) = event {
-                state.value = value
-              }
-            }
-
-            OnChange<ChildState, ChildEvent, String>(of: \.value) { _ in
-              PendingOutputPublisher([ChildEvent.removeParent, .set("stale")])
-            }
+            childReducer
+            removesParentThenSendsStale
           }
         }
 
@@ -502,205 +390,111 @@ final class CombineFeedbackTests: XCTestCase {
             state = .other
           }
         }
-      }
+      },
+      effects: effects
     )
+    observation = store.observe { observed.append($0[case: \.child]?.value) }
 
-    cancellable = system.sink { state in
-      result.append(state[case: \.child]?.value)
-    }
+    effects.runCurrent()
 
-    XCTAssertEqual(result, ["a", nil])
+    XCTAssertEqual(observed.values, ["a", nil], "the stale event must not reach the loop")
   }
+
+  // MARK: IfLet
 
   func test_ifLet_ignores_child_events_while_state_is_nil() {
-    let input = PassthroughSubject<ParentEvent, Never>()
-    var result: [String?] = []
-
-    let system = Publishers.system(
+    let observed = LockedArray<String?>()
+    let store = Store(
       initial: OptionalParentState(child: ChildState(value: "a")),
       machine: Machine<OptionalParentState, ParentEvent> {
-        Reducer { (state: inout OptionalParentState, event: ParentEvent) in
-          switch event {
-          case .removeChild:
-            state.child = nil
-          case .child, .noop:
-            break
-          }
-        }
-
-        Feedback<OptionalParentState, ParentEvent>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        IfLet(
-          state: \.child,
-          event: \.child
-        ) {
+        optionalParentReducer
+        IfLet(state: \.child, event: \.child) {
           Machine<ChildState, ChildEvent> {
-            Reducer { (state: inout ChildState, event: ChildEvent) in
-              if case let .set(value) = event {
-                state.value = value
-              }
-            }
+            childReducer
           }
         }
       }
     )
+    observation = store.observe { observed.append($0.child?.value) }
 
-    cancellable = system.sink { state in
-      result.append(state.child?.value)
-    }
+    store.send(event: .removeChild)
+    store.send(event: .child(.set("b")))
 
-    input.send(.removeChild)
-    input.send(.child(.set("b")))
-
-    XCTAssertEqual(result, ["a", nil, nil])
-    XCTAssertFalse(result.contains("b"))
+    XCTAssertEqual(observed.values, ["a", nil, nil])
   }
 
-  func test_ifLet_cancels_queued_child_output_when_child_state_becomes_nil() {
-    var result: [String?] = []
-
-    let system = Publishers.system(
+  func test_ifLet_drops_later_child_output_when_child_state_becomes_nil() {
+    let observed = LockedArray<String?>()
+    let store = Store(
       initial: OptionalParentState(child: ChildState(value: "a")),
       machine: Machine<OptionalParentState, ParentEvent> {
-        Reducer { (state: inout OptionalParentState, event: ParentEvent) in
-          switch event {
-          case .child(.removeParent):
-            state.child = nil
-          case .child, .removeChild, .noop:
-            break
-          }
-        }
-
-        IfLet(
-          state: \.child,
-          event: \.child
-        ) {
+        optionalParentReducer
+        IfLet(state: \.child, event: \.child) {
           Machine<ChildState, ChildEvent> {
-            Reducer { (state: inout ChildState, event: ChildEvent) in
-              if case let .set(value) = event {
-                state.value = value
-              }
-            }
-
-            OnChange<ChildState, ChildEvent, String>(of: \.value) { _ in
-              PendingOutputPublisher([ChildEvent.removeParent, .set("stale")])
-            }
+            childReducer
+            removesParentThenSendsStale
           }
         }
-      }
+      },
+      effects: effects
     )
+    observation = store.observe { observed.append($0.child?.value) }
 
-    cancellable = system.sink { state in
-      result.append(state.child?.value)
-    }
+    effects.runCurrent()
 
-    XCTAssertEqual(result, ["a", nil])
+    XCTAssertEqual(observed.values, ["a", nil], "the stale event must not reach the loop")
   }
 
   func test_ifLet_keeps_child_feedback_alive_across_parent_events() {
-    let input = PassthroughSubject<ParentEvent, Never>()
-    var starts = 0
-
-    let system = Publishers.system(
+    let starts = LockedCounter()
+    let store = Store(
       initial: OptionalParentState(child: ChildState(value: "a")),
       machine: Machine<OptionalParentState, ParentEvent> {
-        Feedback<OptionalParentState, ParentEvent>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        IfLet(
-          state: \.child,
-          event: \.child
-        ) {
+        optionalParentReducer
+        IfLet(state: \.child, event: \.child) {
           Machine<ChildState, ChildEvent> {
-            Feedback<ChildState, ChildEvent>.custom { _, _ in
-              starts += 1
-              return Empty<Never, Never>()
-            }
+            countsStarts(starts)
           }
         }
-      }
+      },
+      effects: effects
     )
+    effects.runCurrent()
 
-    cancellable = system.sink { _ in }
-    input.send(.noop)
-    input.send(.noop)
+    store.send(event: .noop)
+    effects.runCurrent()
+    store.send(event: .noop)
+    effects.runCurrent()
 
-    XCTAssertEqual(starts, 1)
+    XCTAssertEqual(starts.value, 1)
   }
 
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-  func test_onChange_async_effect_emits_event() {
-    let expectation = expectation(description: "async OnChange emits")
-    var result: [String] = []
-
-    let system = Publishers.system(
-      initial: State(request: "a", values: []),
-      machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          if case let .response(value) = event {
-            state.values.append(value)
+  func test_ifLet_restarts_child_feedback_when_child_state_returns() {
+    let starts = LockedCounter()
+    let store = Store(
+      initial: OptionalParentState(child: ChildState(value: "a")),
+      machine: Machine<OptionalParentState, ParentEvent> {
+        optionalParentReducer
+        IfLet(state: \.child, event: \.child) {
+          Machine<ChildState, ChildEvent> {
+            countsStarts(starts)
           }
         }
-
-        OnChange<State, Event, String>(of: \.request) { request async in
-          Event.response(request)
-        }
-      }
+      },
+      effects: effects
     )
+    effects.runCurrent()
 
-    cancellable = system.sink { state in
-      result = state.values
-      if result == ["a"] {
-        expectation.fulfill()
-      }
-    }
+    store.send(event: .removeChild)
+    effects.runCurrent()
+    XCTAssertEqual(starts.value, 1)
 
-    wait(for: [expectation], timeout: 1)
-    XCTAssertEqual(result, ["a"])
+    store.send(event: .addChild)
+    effects.runCurrent()
+    XCTAssertEqual(starts.value, 2)
   }
 
-  func test_onEvent_asyncSequence_effect_emits_events() throws {
-    guard #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *) else {
-      throw XCTSkip("Typed AsyncSequence.Failure is unavailable on this OS")
-    }
-
-    let input = PassthroughSubject<Event, Never>()
-    let expectation = expectation(description: "async sequence OnEvent emits")
-    var result: [String] = []
-
-    let system = Publishers.system(
-      initial: State(request: nil, values: []),
-      machine: Machine<State, Event> {
-        Reducer { (state: inout State, event: Event) in
-          if case let .response(value) = event {
-            state.values.append(value)
-          }
-        }
-
-        Feedback<State, Event>.custom { _, output in
-          input.enqueue(to: output)
-        }
-
-        OnEvent<State, Event, String?>(\.setRequest) { request in
-          ArrayAsyncSequence([.response(request ?? "nil"), .response("done")])
-        }
-      }
-    )
-
-    cancellable = system.sink { state in
-      result = state.values
-      if result == ["a", "done"] {
-        expectation.fulfill()
-      }
-    }
-    input.send(.setRequest("a"))
-
-    wait(for: [expectation], timeout: 1)
-    XCTAssertEqual(result, ["a", "done"])
-  }
+  // MARK: StoreBinding
 
   @MainActor
   func test_storeBinding_exposesInitialState() {
@@ -753,61 +547,79 @@ final class CombineFeedbackTests: XCTestCase {
     XCTAssertEqual(store.state.count, 1)
     XCTAssertEqual(store.state.text, "")
   }
+}
 
-  // `TaskSubscription.start()` runs after the subscriber receives the
-  // subscription, so a synchronous cancel (or a concurrent cancel from a
-  // re-subscribing operator) can land before `start()`. A cancelled subscriber
-  // must not receive a value: downstream of `enqueue(to:)` that value would
-  // re-enter the loop as a stale, already-flushed effect output.
-  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-  func test_taskPublisher_does_not_deliver_after_synchronous_cancel() async {
-    let received = LockedArray<Int>()
-    let settled = expectation(description: "publisher settled")
-    settled.assertForOverFulfill = false
+// MARK: - Helpers
 
-    TaskPublisher { 42 }.receive(
-      subscriber: CancelImmediatelySubscriber<Int>(
-        onValue: { received.append($0) },
-        onSettled: { settled.fulfill() }
-      )
-    )
+/// An effect body that runs until its task is cancelled. It counts its starts and the
+/// cancellations it sees.
+private final class EndlessEffect: Sendable {
+  let starts = LockedCounter()
+  let cancels = LockedCounter()
 
-    await fulfillment(of: [settled], timeout: 1)
-
-    XCTAssertEqual(
-      received.values, [],
-      "a subscriber that cancelled before start() must not receive values"
-    )
+  func run() async {
+    _ = starts.increment()
+    let (stream, continuation) = AsyncStream<Never>.makeStream()
+    // The stream has no values and no end, so the loop ends only when the task is cancelled.
+    for await _ in stream {}
+    withExtendedLifetime(continuation) {}
+    if Task.isCancelled {
+      _ = cancels.increment()
+    }
   }
 }
 
-/// A subscriber that cancels the moment it receives its subscription, used to
-/// prove a cancelled `TaskPublisher` never delivers.
-private final class CancelImmediatelySubscriber<Input>: Subscriber, @unchecked Sendable {
-  typealias Failure = Never
-
-  private let onValue: @Sendable (Input) -> Void
-  private let onSettled: @Sendable () -> Void
-
-  init(onValue: @escaping @Sendable (Input) -> Void, onSettled: @escaping @Sendable () -> Void) {
-    self.onValue = onValue
-    self.onSettled = onSettled
+private let requestReducer = Reducer<State, Event> { state, event in
+  switch event {
+  case let .setRequest(request):
+    state.request = request
+  case let .response(value):
+    state.values.append(value)
+  case .noop:
+    break
   }
+}
 
-  func receive(subscription: Subscription) {
-    subscription.cancel()
-    // Give the task time to run and attempt delivery before the test asserts.
-    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { [onSettled] in
-      onSettled()
-    }
+private let childReducer = Reducer<ChildState, ChildEvent> { state, event in
+  if case let .set(value) = event {
+    state.value = value
   }
+}
 
-  func receive(_ input: Input) -> Subscribers.Demand {
-    onValue(input)
-    return .none
+private let optionalParentReducer = Reducer<OptionalParentState, ParentEvent> { state, event in
+  switch event {
+  case .addChild:
+    state.child = ChildState(value: "a")
+  case .removeChild, .child(.removeParent):
+    state.child = nil
+  case .child, .noop:
+    break
   }
+}
 
-  func receive(completion: Subscribers.Completion<Never>) {}
+/// Adds one "!" to a value that has none, so the loop settles after one event.
+private var addsOneMark: OnChange<ChildState, ChildEvent, String> {
+  OnChange(of: \.value) { value in
+    ArrayAsyncSequence<ChildEvent>(value.hasSuffix("!") ? [] : [.set(value + "!")])
+  }
+}
+
+/// Asks the parent to remove the child, then sends an event that must be dropped.
+private var removesParentThenSendsStale: OnChange<ChildState, ChildEvent, String> {
+  OnChange(of: \.value) { _ in
+    ArrayAsyncSequence<ChildEvent>([.removeParent, .set("stale")])
+  }
+}
+
+/// Counts how many times the child feedback starts: `OnStoreStart` builds its sequence once
+/// for each start.
+private func countsStarts(
+  _ starts: LockedCounter
+) -> OnStoreStart<ChildState, ChildEvent, ArrayAsyncSequence<ChildEvent>> {
+  OnStoreStart {
+    _ = starts.increment()
+    return ArrayAsyncSequence([])
+  }
 }
 
 private struct BindingTestState: Equatable, Sendable {
@@ -837,7 +649,7 @@ private struct BindingTestMachine: StateMachine {
   }
 }
 
-private struct State: Equatable {
+private struct State: Equatable, Sendable {
   var request: String?
   var values: [String]
 }
@@ -849,16 +661,16 @@ private enum Event: Equatable, Sendable {
   case noop
 }
 
-private struct ParentState: Equatable {
+private struct ParentState: Equatable, Sendable {
   var child: ChildState
 }
 
-private struct OptionalParentState: Equatable {
+private struct OptionalParentState: Equatable, Sendable {
   var child: ChildState?
 }
 
 @CasePathable
-private enum SwitchParentState: Equatable {
+private enum SwitchParentState: Equatable, Sendable {
   case child(ChildState)
   case other
 }
@@ -866,11 +678,12 @@ private enum SwitchParentState: Equatable {
 @CasePathable
 private enum ParentEvent: Equatable, Sendable {
   case child(ChildEvent)
+  case addChild
   case removeChild
   case noop
 }
 
-private struct ChildState: Equatable {
+private struct ChildState: Equatable, Sendable {
   var value: String
 }
 

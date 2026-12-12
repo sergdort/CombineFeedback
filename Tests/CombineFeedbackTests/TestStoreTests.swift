@@ -1,7 +1,5 @@
-import Combine
 import CombineFeedback
 import CombineFeedbackTest
-import IssueReporting
 import Foundation
 import XCTest
 
@@ -68,148 +66,123 @@ private struct Fetcher: StateMachine {
   }
 }
 
+// A search that waits on an injected clock before it answers. A new query replaces the wait.
+private struct Search: StateMachine {
+  let clock: any Clock<Duration>
+
+  struct State: Equatable {
+    var query = ""
+    var searched: [String] = []
+  }
+
+  enum Event {
+    case setQuery(String)
+    case didSearch(String)
+  }
+
+  @StateMachineBuilder<State, Event>
+  var body: some StateMachine<State, Event> {
+    Reducer<State, Event> { state, event in
+      switch event {
+      case let .setQuery(query): state.query = query
+      case let .didSearch(query): state.searched.append(query)
+      }
+    }
+    OnChange(of: { $0.query.isEmpty ? nil : $0.query }) { [clock] (query: String) async in
+      try? await clock.sleep(for: .milliseconds(300))
+      return Event.didSearch(query)
+    }
+  }
+}
+
 @MainActor
 final class TestStoreTests: XCTestCase {
-  // With an immediate mock, the loop reaches `.idle` with data essentially
-  // instantly, well under the default 100ms budget.
-  func test_fetchNext_reaches_loaded() async throws {
+  func test_fetchNext_reaches_loaded() async {
     let store = TestStore(
       initial: Fetcher.State(),
       machine: Fetcher(fetch: { page in [page * 10, page * 10 + 1] })
     )
 
     store.send(.fetchNext)
-    await store.wait { $0.status == .idle && !$0.items.isEmpty }
+    store.runCurrent()
 
-    XCTAssertEqual(store.state.items, [10, 11])
-    XCTAssertEqual(store.state.page, 1)
+    XCTAssertEqual(store.state, Fetcher.State(items: [10, 11], page: 1, status: .idle))
   }
 
-  // Ordered key-waypoints (style 3) fall out of sequential `wait`s — no new API.
-  func test_pagination_two_pages_in_order() async throws {
+  func test_pagination_two_pages_in_order() async {
     let store = TestStore(
       initial: Fetcher.State(),
       machine: Fetcher(fetch: { page in [page * 10] })
     )
 
     store.send(.fetchNext)
-    await store.wait { $0.status == .idle && $0.items == [10] }
+    store.runCurrent()
+    XCTAssertEqual(store.state, Fetcher.State(items: [10], page: 1, status: .idle))
 
     store.send(.fetchNext)
-    await store.wait { $0.status == .idle && $0.items == [10, 20] }
-
-    XCTAssertEqual(store.state.page, 2)
+    store.runCurrent()
+    XCTAssertEqual(store.state, Fetcher.State(items: [10, 20], page: 2, status: .idle))
   }
 
-  // A transient waypoint (`.loading`) the loop has already left behind is still
-  // observable, because `wait` consumes the recorded trajectory in order rather
-  // than polling the instantaneous state. This settles the loop to `.idle`
-  // *before* the first `wait`, so `.loading` is provably gone from the current
-  // state — the pre-fix polling implementation timed out here.
-  func test_wait_observes_a_transient_waypoint_after_the_loop_settled() async {
+  // A state that the loop leaves when the effect answers (the spinner) is the state between
+  // `send` and `runCurrent()`. The effect does not run before `runCurrent()`, so the test
+  // reads the spinner with no race.
+  func test_a_waiting_state_is_readable_between_send_and_runCurrent() async {
     let store = TestStore(
       initial: Fetcher.State(),
       machine: Fetcher(fetch: { page in [page * 10] })
     )
 
     store.send(.fetchNext)
+    XCTAssertEqual(store.state, Fetcher.State(status: .loading))
 
-    // Settle the loop (not via `wait`) to `.idle` with data. Effects run in `runCurrent()`.
-    await store.runCurrent()
-    XCTAssertEqual(store.state.items, [10])
-
-    let reporter = RecordingIssueReporter()
-    await withIssueReporters([reporter]) {
-      await store.wait { $0.status == .loading }                       // the spinner...
-      await store.wait { $0.status == .idle && $0.items == [10] }      // ...then data
-    }
-
-    XCTAssertEqual(reporter.messages, [], reporter.messages.first ?? "")
+    store.runCurrent()
+    XCTAssertEqual(store.state, Fetcher.State(items: [10], page: 1, status: .idle))
   }
 
-  // The trajectory cursor must not manufacture false positives: a predicate no
-  // recorded state satisfies still times out.
-  func test_wait_times_out_for_a_state_never_reached() async {
-    let store = TestStore(
-      initial: Fetcher.State(),
-      machine: Fetcher(fetch: { page in [page * 10] })
-    )
-
-    store.send(.fetchNext)
-
-    let reporter = RecordingIssueReporter()
-    await withIssueReporters([reporter]) {
-      await store.wait(timeout: 0.05) { $0.items.count == 99 }
-    }
-
-    XCTAssertEqual(reporter.messages.count, 1)
-  }
-
-  // Retry after a failure: the destination is what matters, not the path.
-  func test_retry_after_failure_reaches_loaded() async throws {
+  func test_retry_after_failure_reaches_loaded() async {
     let shouldFail = LockedFlag(true)
     let store = TestStore(
       initial: Fetcher.State(),
       machine: Fetcher(fetch: { page in
         if shouldFail.swap(false) {
-          throw NSError(domain: "test", code: 1)
+          throw FetchFailure()
         }
         return [page * 10]
       })
     )
 
     store.send(.fetchNext)
-    await store.wait { if case .failed = $0.status { return true } else { return false } }
+    store.runCurrent()
+    XCTAssertEqual(store.state, Fetcher.State(status: .failed("FetchFailure()")))
 
     store.send(.retry)
-    await store.wait { $0.status == .idle && $0.items == [10] }
+    store.runCurrent()
+    XCTAssertEqual(store.state, Fetcher.State(items: [10], page: 1, status: .idle))
   }
 
-  // Prove the diagnostic: a predicate that never holds times out with a
-  // trajectory the developer can actually read.
-  func test_timeout_reports_trajectory() async {
-    let store = TestStore(
-      initial: Fetcher.State(),
-      machine: Fetcher(fetch: { _ in [1] })
-    )
+  // Time is a dependency: the test advances the clock, then runs the effects.
+  func test_a_clock_sleep_ends_after_the_test_advances_the_clock_and_runs_the_effects() async {
+    let clock = ManualClock()
+    let store = TestStore(initial: Search.State(), machine: Search(clock: clock))
 
-    store.send(.fetchNext)
-    // The predicate never holds, so wait reports a test issue once the timeout
-    // elapses. A custom reporter captures it instead of failing this test.
-    let reporter = RecordingIssueReporter()
-    await withIssueReporters([reporter]) {
-      await store.wait(timeout: 0.05) { $0.items.count == 99 }
-    }
+    store.send(.setQuery("s"))
+    store.runCurrent()  // The effect starts and sleeps.
+    store.send(.setQuery("sw"))
+    store.runCurrent()
 
-    XCTAssertEqual(reporter.messages.count, 1)
-    let message = reporter.messages.first ?? ""
-    XCTAssertTrue(message.contains("timed out"), message)
-    // The recorded trajectory should show the loaded state with items [1].
-    XCTAssertTrue(message.contains("Observed trajectory"), message)
-    XCTAssertTrue(message.contains("1"), message)
+    clock.advance(by: .milliseconds(299))
+    store.runCurrent()
+    XCTAssertEqual(store.state.searched, [])
+
+    clock.advance(by: .milliseconds(1))
+    XCTAssertEqual(store.state.searched, [], "the clock only makes the effect ready")
+    store.runCurrent()
+    XCTAssertEqual(store.state.searched, ["sw"])
   }
 }
 
-private final class RecordingIssueReporter: IssueReporter, @unchecked Sendable {
-  private let lock = NSLock()
-  private var _messages: [String] = []
-  var messages: [String] {
-    lock.lock(); defer { lock.unlock() }
-    return _messages
-  }
-
-  func reportIssue(
-    _ message: @autoclosure () -> String?,
-    severity: IssueSeverity,
-    fileID: StaticString,
-    filePath: StaticString,
-    line: UInt,
-    column: UInt
-  ) {
-    let captured = message() ?? ""
-    lock.lock(); _messages.append(captured); lock.unlock()
-  }
-}
+private struct FetchFailure: Error {}
 
 private final class LockedFlag: @unchecked Sendable {
   private let lock = NSLock()

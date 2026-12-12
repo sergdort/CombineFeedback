@@ -25,7 +25,7 @@ import SwiftUI
 ///       }
 ///   }
 /// }
-public struct SwitchStoreView<State, Event, Content>: View where Content: View {
+public struct SwitchStoreView<State: Sendable, Event: Sendable, Content>: View where Content: View {
   private let store: Store<State, Event>
   @StoreBinding<State, Event> private var state: State
   private let content: (State) -> Content
@@ -42,11 +42,11 @@ public struct SwitchStoreView<State, Event, Content>: View where Content: View {
 
   public var body: some View {
     content(state)
-    .environmentObject(StoreObservableObject(store: self.store))
+      .environment(StoreReference(store: self.store))
   }
 }
 
-extension SwitchStoreView where State: Equatable & Sendable {
+extension SwitchStoreView where State: Equatable {
   public init(
     store: Store<State, Event>,
     @ViewBuilder content: @escaping (State) -> Content
@@ -57,8 +57,14 @@ extension SwitchStoreView where State: Equatable & Sendable {
 
 /// Implementation is taken and adapted from the TCA
 /// A convenient view helper that lets you match cases of the ``SwitchStoreView`` state
-public struct CaseLetStoreView<GlobalState, GlobalEvent, LocalState, LocalEvent, Content: View>: View {
-  @EnvironmentObject private var store: StoreObservableObject<GlobalState, GlobalEvent>
+public struct CaseLetStoreView<
+  GlobalState: Sendable,
+  GlobalEvent: Sendable,
+  LocalState: Sendable,
+  LocalEvent: Sendable,
+  Content: View
+>: View {
+  @Environment(StoreReference<GlobalState, GlobalEvent>.self) private var store
   public let toLocalState: @Sendable (GlobalState) -> LocalState?
   public let fromLocalEvent: @Sendable (LocalEvent) -> GlobalEvent
   public let content: (Store<LocalState, LocalEvent>) -> Content
@@ -85,7 +91,9 @@ public struct CaseLetStoreView<GlobalState, GlobalEvent, LocalState, LocalEvent,
   }
 }
 
-private class StoreObservableObject<State, Event>: ObservableObject {
+/// Carries the store of a ``SwitchStoreView`` through the environment. The environment takes an
+/// `Observable` object; the store never changes, so the object has nothing to observe.
+private final class StoreReference<State: Sendable, Event: Sendable>: Observable {
   let wrappedValue: Store<State, Event>
 
   init(store: Store<State, Event>) {

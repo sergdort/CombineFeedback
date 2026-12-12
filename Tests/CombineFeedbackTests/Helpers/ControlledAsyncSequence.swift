@@ -1,6 +1,5 @@
 import Foundation
 
-@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, *)
 final class ControlledAsyncSequence<Element: Sendable>: @unchecked Sendable {
   private let lock = NSLock()
   private let stream: AsyncStream<Element>
@@ -29,6 +28,12 @@ final class ControlledAsyncSequence<Element: Sendable>: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return iteratorCount
+  }
+
+  var hasTerminated: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return isTerminated
   }
 
   func yield(_ element: Element) {
