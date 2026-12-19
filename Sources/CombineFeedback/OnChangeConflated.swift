@@ -7,6 +7,11 @@
 ///   delivered.
 /// - While an effect runs, only the newest value waits. A value that a newer one replaces never
 ///   runs. The waiting value starts when the running effect ends.
+/// - The lane reads the waiting value after the loop has reduced the events of the effect that
+///   ended. A projection that depends on the result of the effect (for example, the values that
+///   are not saved yet) therefore never starts a value that the ended effect already handled. The
+///   lane still waits for nothing: the effect's task queues "finished" behind its events, and the
+///   loop handles it in order.
 /// - With an optional projection, `nil` clears the waiting value and leaves the running effect
 ///   alone.
 /// - When the store ends, or the `IfLet` or `Scope` child that holds the feedback goes away, the

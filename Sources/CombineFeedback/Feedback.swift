@@ -6,16 +6,28 @@ struct FeedbackOutput<Event: Sendable>: Sendable {
   let executor: (any TaskExecutor)?
   /// Sends an event to the loop. The loop drops the event when `token` is closed.
   let send: @Sendable (Event, Token) -> Void
+  /// Queues `work` behind the events that were sent before the call. The loop runs it inside the
+  /// drain, after it reduced those events. The loop drops `work` when it has ended.
+  let afterQueued: @Sendable (_ work: @escaping @Sendable () -> Void) -> Void
 
-  init(executor: (any TaskExecutor)?, send: @escaping @Sendable (Event, Token) -> Void) {
+  init(
+    executor: (any TaskExecutor)?,
+    send: @escaping @Sendable (Event, Token) -> Void,
+    afterQueued: @escaping @Sendable (_ work: @escaping @Sendable () -> Void) -> Void
+  ) {
     self.executor = executor
     self.send = send
+    self.afterQueued = afterQueued
   }
 
   func map<LocalEvent: Sendable>(
     _ transform: @escaping @Sendable (LocalEvent) -> Event
   ) -> FeedbackOutput<LocalEvent> {
-    FeedbackOutput<LocalEvent>(executor: executor) { [send] event, token in send(transform(event), token) }
+    FeedbackOutput<LocalEvent>(
+      executor: executor,
+      send: { [send] event, token in send(transform(event), token) },
+      afterQueued: afterQueued
+    )
   }
 }
 
