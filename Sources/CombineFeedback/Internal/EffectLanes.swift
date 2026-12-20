@@ -179,7 +179,8 @@ private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
 /// The lane reads the waiting input after the loop reduced the events of the run that ended. When
 /// the effect returns, its task queues "the run finished" in the queue of the loop, behind those
 /// events. The loop handles it inside the drain, so the waiting input is the one that the state
-/// after those events gives. The task takes no lock for it and waits for nothing.
+/// after those events gives. The task takes no lock for it and waits for nothing. An event that
+/// another feedback sends in reaction to those events comes after "finished", so it is not covered.
 private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane {
   private enum State {
     case idle
