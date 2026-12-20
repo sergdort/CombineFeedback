@@ -175,6 +175,12 @@ private final class MergedLane<Input: Sendable, Event: Sendable>: EffectLane {
 
 /// One run at a time. An input that arrives while a run goes waits, and the newest waiting input
 /// runs next. While a run goes, `cleared` clears the waiting input. An idle lane ignores `cleared`.
+///
+/// The lane reads the waiting input after the loop reduced the events of the run that ended. When
+/// the effect returns, its task queues "the run finished" in the queue of the loop, behind those
+/// events. The loop handles it inside the drain, so the waiting input is the one that the state
+/// after those events gives. The task takes no lock for it and waits for nothing. An event that
+/// another feedback sends in reaction to those events comes after "finished", so it is not covered.
 private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane {
   private enum State {
     case idle
@@ -218,26 +224,32 @@ private final class ConflatedLane<Input: Sendable, Event: Sendable>: EffectLane 
     run?.cancel()
   }
 
-  private func start(_ run: Run, _ first: Input) {
+  /// A run executes one input. When the effect returns, the task queues `finish(_:)` behind the
+  /// events that the effect sent, and ends.
+  private func start(_ run: Run, _ input: Input) {
     core.start(run) { [self] in
-      var next: Input? = first
-      while let input = next {
-        await core.perform(input, in: run)
-        next = finish(run)
-      }
+      await core.perform(input, in: run)
+      core.output.afterQueued { [self] in finish(run) }
     }
   }
 
-  /// Returns the waiting input for `run` to execute next. When none waits, the run leaves the
-  /// lane. Both happen under one lock, so `receive` sees either a running lane and stores its
-  /// input, or an idle lane and starts a run: no input is lost between the two. A run that the lane
-  /// cancelled is no longer the running one: it takes no input and leaves nothing to clear.
-  private func finish(_ run: Run) -> Input? {
-    state.withLock { state in
+  /// Runs inside the drain, after the loop reduced the events of `run`. It starts the waiting
+  /// input in a new run. When none waits, the lane goes idle. Both happen under one lock, so
+  /// `receive` sees either a running lane and stores its input, or an idle lane and starts a
+  /// run: no input is lost between the two. A run that the lane cancelled is no longer the
+  /// running one: it starts nothing and leaves nothing to clear.
+  private func finish(_ run: Run) {
+    let next = state.withLock { state -> (run: Run, input: Input)? in
       guard case let .running(current, waiting) = state, current === run else { return nil }
-      state = waiting == nil ? .idle : .running(run, waiting: nil)
-      return waiting
+      guard let waiting else {
+        state = .idle
+        return nil
+      }
+      let next = core.makeRun()
+      state = .running(next, waiting: nil)
+      return (next, waiting)
     }
+    if let next { start(next.run, next.input) }
   }
 }
 

@@ -54,6 +54,9 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
   private enum Command {
     case start([Feedback<State, Event>])
     case event(Event, Token)
+    /// Work that a lane queued behind the events of its run. It runs after those events are
+    /// reduced.
+    case afterQueued(@Sendable () -> Void)
     case attach(StateObserver<State>)
     case detach(StateObserver<State>)
     case end
@@ -70,11 +73,17 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
       return true
     }
 
-    /// An ended loop drops its queued events, but still runs the other commands.
+    /// An ended loop drops its queued events and the work that follows them, so no lane starts a
+    /// run after the end. It still runs the other commands.
     mutating func next() -> Command? {
       while !commands.isEmpty {
         let command = commands.removeFirst()
-        if isEnded, case .event = command { continue }
+        if isEnded {
+          switch command {
+          case .event, .afterQueued: continue
+          default: break
+          }
+        }
         return command
       }
       return nil
@@ -181,9 +190,11 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
   private func perform(_ command: Command, in loop: inout Loop) {
     switch command {
     case let .start(feedbacks):
-      let output = FeedbackOutput<Event>(executor: executor) { [weak self] event, token in
-        self?.send(event, for: token)
-      }
+      let output = FeedbackOutput<Event>(
+        executor: executor,
+        send: { [weak self] event, token in self?.send(event, for: token) },
+        afterQueued: { [weak self] work in _ = self?.run(.afterQueued(work)) }
+      )
       loop.feedbacks = feedbacks.map { $0.start(output) }
       for feedback in loop.feedbacks { feedback.receive(loop.state, nil) }
     case let .event(event, token):
@@ -193,6 +204,8 @@ final class Floodgate<State: Sendable, Event: Sendable>: Sendable {
       current.withLock { $0 = state }
       for observer in loop.observers { observer.receive(state) }
       for feedback in loop.feedbacks { feedback.receive(state, event) }
+    case let .afterQueued(work):
+      work()
     case let .attach(observer):
       loop.observers.append(observer)
       observer.receive(loop.state)

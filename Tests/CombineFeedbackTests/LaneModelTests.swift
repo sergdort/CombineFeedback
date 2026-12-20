@@ -256,6 +256,9 @@ private struct Model {
   enum Queued {
     case event(ModelEvent)
     case output(run: Int, value: Int)
+    /// A conflated run ended. The lane queues this behind the outputs of the run, so it reads
+    /// the waiting item after the loop reduced them.
+    case finished(run: Int)
   }
 
   let policy: LanePolicy
@@ -295,15 +298,17 @@ private struct Model {
       }
       run.commands = []
       runs[id] = run
-      // The task of a conflated lane goes on with the waiting item.
-      if run.isEnded, policy == .conflated, !lanes[run.lane].isClosed {
-        lanes[run.lane].runs = []
-        if let item = lanes[run.lane].waiting.take() {
-          start(item, in: run.lane)
-          ready.append(item.id)
-        }
-      }
+      if run.isEnded, policy == .conflated { queue.append(.finished(run: id)) }
     }
+  }
+
+  /// Runs the ready tasks and handles the queue until nothing is ready, like `runCurrent()` on
+  /// a store that no other thread drains: a run that a finished run starts runs in the same call.
+  mutating func runCurrent() {
+    repeat {
+      runExecutor()
+      drain()
+    } while runs.values.contains { !$0.isEnded && (!$0.isStarted || !$0.commands.isEmpty) }
   }
 
   /// Handles the queue in order, like the drain.
@@ -315,6 +320,11 @@ private struct Model {
       case let .output(id, value):
         guard isAlive, let run = runs[id], !run.isCancelled, !lanes[run.lane].isClosed else { continue }
         expected.reduced[id, default: []].append(value)
+      case let .finished(id):
+        // A lane that was cancelled, or that runs another run now, ignores a run that ended.
+        guard let run = runs[id], !lanes[run.lane].isClosed, lanes[run.lane].runs == [id] else { continue }
+        lanes[run.lane].runs = []
+        if let item = lanes[run.lane].waiting.take() { start(item, in: run.lane) }
       }
     }
   }
@@ -467,7 +477,7 @@ private final class Scenario {
       model.runs[run]?.commands.append(command)
       world.post(command, to: run)
     case .runCurrent:
-      model.runExecutor()
+      model.runCurrent()
       executor.runCurrent()
     case .release:
       model.release()

@@ -1,6 +1,7 @@
 import CasePaths
 import CombineFeedback
 import CombineFeedbackTest
+import Foundation
 import XCTest
 
 /// The contract of `OnChangeConflated`: one effect at a time. A running effect is never
@@ -150,6 +151,58 @@ final class OnChangeConflatedTests: XCTestCase {
     XCTAssertEqual(store.state.values, ["a", "c"])
   }
 
+  /// The projection depends on the result of the effect: `unsaved` is `picked` minus `saved`.
+  /// Another thread holds the drain when the first effect sends `saved`, so that event is queued
+  /// and not yet reduced when the effect returns. The lane must read the waiting value only after
+  /// that event is reduced: it then runs `["font"]`, not `["layout", "font"]`, and "layout" is
+  /// saved once.
+  func test_the_waiting_value_is_read_after_the_output_of_the_previous_run_is_reduced() {
+    let saves = LockedArray<[String]>()
+    let drain = BlockedDrain()
+    let store = TestStore(
+      initial: SaveState(),
+      machine: Machine<SaveState, SaveEvent> {
+        Reducer<SaveState, SaveEvent> { state, event in
+          switch event {
+          case let .pick(item): state.picked.append(item)
+          case let .saved(items): state.saved.append(contentsOf: items)
+          case .block: break
+          }
+        }
+        OnChangeConflated<SaveState, SaveEvent, [String]>(of: { (state: SaveState) -> [String]? in
+          state.unsaved.isEmpty ? nil : state.unsaved
+        }) { items async in
+          saves.append(items)
+          return .saved(items)
+        }
+        SideEffect<SaveState, SaveEvent>(synchronous: { _, event in
+          if case .block = event { drain.block() }
+        })
+      }
+    )
+
+    store.send(.pick("layout"))
+    store.send(.pick("font"))
+
+    // `block` reduces on another thread and holds the drain until the test releases it.
+    let blocker = store.store
+    DispatchQueue.global().async {
+      blocker.send(event: .block)
+      drain.markDone()
+    }
+    drain.waitUntilBlocked()
+
+    store.runCurrent()
+    XCTAssertEqual(saves.values, [["layout"]], "the lane must not start the waiting value before `saved` is reduced")
+
+    drain.release()
+    drain.waitUntilDone()
+    store.runCurrent()
+
+    XCTAssertEqual(saves.values, [["layout"], ["font"]])
+    XCTAssertEqual(store.state.saved, ["layout", "font"])
+  }
+
   // MARK: Helpers
 
   private func asyncEffect(_ probe: EffectProbe) -> OnChangeConflated<LaneState, LaneEvent, String> {
@@ -171,4 +224,34 @@ final class OnChangeConflatedTests: XCTestCase {
       }
     )
   }
+}
+
+private struct SaveState: Equatable, Sendable {
+  var picked: [String] = []
+  var saved: [String] = []
+
+  var unsaved: [String] { picked.filter { !saved.contains($0) } }
+}
+
+private enum SaveEvent: Equatable, Sendable {
+  case pick(String)
+  case saved([String])
+  case block
+}
+
+/// Holds the drain of a store on the thread that reduces `block`, until the test releases it.
+private final class BlockedDrain: @unchecked Sendable {
+  private let blocked = DispatchSemaphore(value: 0)
+  private let released = DispatchSemaphore(value: 0)
+  private let done = DispatchSemaphore(value: 0)
+
+  func block() {
+    blocked.signal()
+    released.wait()
+  }
+
+  func waitUntilBlocked() { blocked.wait() }
+  func release() { released.signal() }
+  func markDone() { done.signal() }
+  func waitUntilDone() { done.wait() }
 }
