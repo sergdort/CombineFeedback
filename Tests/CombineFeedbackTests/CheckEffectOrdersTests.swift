@@ -422,6 +422,14 @@ private struct FakeError: Error {}
     #expect(throwing == returning, "returning: \(returning), throwing: \(throwing)")
   }
 
+  @Test func suspendingKeepsATypedError() async {
+    func load() async throws(FakeError) -> Int {
+      try await suspending { () async throws(FakeError) -> Int in throw FakeError() }
+    }
+
+    await #expect(throws: FakeError.self) { try await load() }
+  }
+
   // MARK: - Release
 
   /// Each run has an effect that sleeps for ever. It ends, and releases what it holds, also when

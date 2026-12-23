@@ -310,8 +310,9 @@ The search throws an `EffectOrderFailure` when:
   [What `TestStore` does not support](#what-teststore-does-not-support)).
 - A method that returns a stream and is not `async` gets no pauses, from `suspending` or
   from `@Suspending`. Put the pauses in the stream of the fake.
-- `suspending` does not keep a typed error. In a fake method with `throws(Failure)`, call
-  `await Task.yield()` before and after the work, also after it throws.
+- In a fake method with `throws(Failure)`, state the type of the closure:
+  `suspending { () async throws(Failure) -> Book in ... }`. Without it, Swift infers
+  `any Error`.
 - A Mockable call without a stub can stop the test process with `fatalError`. No failure
   of the search appears then.
 - The body must be deterministic. Make the fakes and the store inside the body, and do

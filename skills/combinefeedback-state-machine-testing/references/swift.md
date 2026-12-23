@@ -101,8 +101,8 @@ For a Mockable mock, put `@Suspending` next to `@Mockable` on the protocol, and 
 `SuspendingBooks(mock)` to the machine. The target of the protocol depends on
 `CombineFeedbackMacros` and defines `MOCKING` in debug builds.
 
-`suspending` does not keep a typed error. In a fake method with `throws(Failure)`, call
-`await Task.yield()` before and after the work, also after it throws.
+In a fake method with `throws(Failure)`, state the type of the closure:
+`suspending { () async throws(Failure) -> Book in ... }`.
 
 ### Fake Parity
 
