@@ -434,10 +434,28 @@ machine nonisolated and pass fakes that answer on the calling thread.
 
 `runCurrent()` runs the ready steps in the order they became ready. This is one
 order of many: on a real executor, two effects that are ready at the same time
-can run in either order. Most tests need only this default. To check a rule that
-must hold in every order, for example for two effects that race, pass
-`TestEffectExecutor(order: .seeded(seed))` and run many seeds. The library tests
-its own lanes this way.
+can run in either order. Most tests need only this default.
+
+To check a rule that must hold in every order, for example for two effects that
+race, use `checkEffectOrders`. It runs the body of a test once for each order,
+and stops at the first order that breaks the rule:
+
+```swift
+try checkEffectOrders(.reorderings(upTo: 2)) { run in
+    let books = BooksFake()
+    let store = TestStore(initial: Editor.State(), machine: Editor(books: books), effects: run.effects)
+    store.send(.rename("Dune"))
+    store.send(.rename("Dune Messiah"))
+    store.runCurrent()
+    try run.check(books.saved.last == "Dune Messiah", "the server has an old title")
+}
+```
+
+The fakes must suspend, or the search cannot change the order inside them. Use
+`suspending` in a handwritten fake. For a mock, the `CombineFeedbackMacros`
+product has the `@Suspending` macro: it writes a wrapper for a protocol. For a
+cheaper, random sample of orders, pass `TestEffectExecutor(order: .seeded(seed))`
+and run many seeds. The library tests its own lanes this way.
 
 A plain `Store` takes the executor too: `Store(initial:machine:effects:)`. See
 [`Sources/CombineFeedbackTest/README.md`](Sources/CombineFeedbackTest/README.md)

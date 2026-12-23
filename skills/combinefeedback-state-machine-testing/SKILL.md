@@ -60,6 +60,8 @@ Primitives to expect:
 - `runCurrent`: runs every ready effect until each one waits again, and reduces
   every event they sent. There is no `wait`, no timeout, and no polling.
 - `state`: the current state.
+- `checkEffectOrders`: runs a test body once for each order of the effects (see
+  "Effect Order Checks").
 - The reducer can be exposed as a property, so a test can call it directly and
   synchronously.
 
@@ -97,6 +99,58 @@ mechanism instead; the skill is agnostic to how injection happens.
 
 A test has one shape: `send`, then `runCurrent`, then assert on `state`. The test
 decides when effects run, so the state it reads is always the same.
+
+## Effect Order Checks
+
+A `TestStore` test shows one order of effects. `checkEffectOrders` runs the same test
+body once for each order, and stops at the first order that breaks a rule of the body.
+
+### When To Choose It
+
+Choose it when two or more effects can be in progress at the same time, and a rule must
+hold whichever one finishes first. Examples: a save and a reload, two saves of one item,
+two requests whose answers can arrive in either order.
+
+Do not choose it for:
+
+- a machine that runs one effect at a time. Use a plain `TestStore` test;
+- a flaky test. The search needs a body that does the same thing each time. Find what is
+  outside the control of the test first.
+
+### How To Write One
+
+1. State the rule as a condition on the state or on the data of a fake.
+2. Make the fake and the `TestStore` inside the body, so that each run starts fresh.
+3. Give the store the executor of the run.
+4. Send the events, call `runCurrent`, and check the rule with the `check` method of the run.
+5. Make each double suspend: wrap the work of a handwritten fake in `suspending`, or use
+   the `@Suspending` wrapper for a mock.
+6. Start with a small number of reorderings, for example two.
+
+A rule about effect order usually needs a fake that keeps data, for example an array of
+books that `save` changes and `load` reads. A mock with fixed answers cannot tell a
+stale result from a correct one. When the calls do not depend on each other, a plain
+stub is enough.
+
+A double that answers at once does not suspend. The search then has no order to change
+inside it, so the test can pass and miss the race. A method that returns a stream and is
+not `async` gets no pauses. A mock call without a stub can stop the test process.
+
+A pass says that the checked orders keep the rule for this body. It does not say more.
+
+### Fake Parity
+
+A fake is a second implementation of a dependency. It can drift from the first one.
+
+- Put a handwritten fake next to the production implementation.
+- Keep only the behavior that the rule needs.
+- Add a comment that names the production behavior that the fake copies.
+- Change the fake and the production implementation in the same commit.
+- Where practical, run one shared set of contract tests against the fake and against the
+  production implementation, for example with an in-memory database. Of these rules,
+  only this one detects drift.
+
+Nothing enforces parity automatically. A green order check is only as true as its fake.
 
 ## TestStore Workflow
 
@@ -224,6 +278,12 @@ fetch: returns [Movie(id: page)] immediately; no call assertion (it's a read).
 save: succeeds; assert called with the loaded movies.
 ```
 
+### Effect Order Checks
+
+For each rule that depends on effect order: the rule, the fake and the production
+behavior that it copies, and the contract tests that both pass. Write "none" when no two
+effects overlap.
+
 ### Time Control
 
 State whether the machine needs a test clock, and where it is
@@ -243,5 +303,7 @@ Ask only questions that change what is asserted, such as:
   test then depends on timing.
 - Testing work that leaves the effect executor through `TestStore` — inject a fake
   that answers on the calling thread.
+- Checking effect orders with doubles that never suspend: the search has nothing to
+  reorder. Put `suspending` in the fake, not `Task.yield()` calls in the test body.
 - Treating a green Tier 1 reducer test as proof the feature works — feedback
   wiring stays unverified until a Tier 2 test exercises it.

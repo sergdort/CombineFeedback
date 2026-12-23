@@ -57,6 +57,9 @@ store.store                     // the production Store, for example to scope it
 
 TestEffectExecutor()                     // runs the ready effects in the order they became ready
 TestEffectExecutor(order: .seeded(42))   // runs them in a random order that repeats for the seed
+
+try checkEffectOrders(.reorderings(upTo: 2)) { run in ... }   // runs the body once for each effect order
+await suspending { ... }                                      // lets other effects run around a fake's work
 ```
 
 - **Effects run only in `runCurrent()`.** A `TestStore` owns a `TestEffectExecutor`, a
@@ -64,6 +67,8 @@ TestEffectExecutor(order: .seeded(42))   // runs them in a random order that rep
   does not run them. `runCurrent()` runs every ready effect until each one waits again
   (on a gate, a clock sleep, a stream) and reduces every event they sent. Effects that
   those events start run too. After it returns, a plain `#expect(store.state ...)` is safe.
+  In a [`checkEffectOrders`](#check-effect-orders) run, `send` can also run a ready job
+  before it reduces the event.
 - **`send` is synchronous.** `TestStore` reduces an event on the thread that sends it, like
   a production `Store`. When `send` returns, the loop has reduced the event and started its
   feedbacks. Events that synchronous feedbacks send have also reduced. No event reduces
@@ -84,8 +89,8 @@ TestEffectExecutor(order: .seeded(42))   // runs them in a random order that rep
 `runCurrent()` runs the ready jobs first in, first out. This shows one order only. Two
 effects that are ready at the same time run in the other order on a real executor.
 
-Most tests need only the default. A test of a rule that must hold in every order can run
-many seeds:
+Most tests need only the default. For a rule that must hold in every order, use
+[`checkEffectOrders`](#check-effect-orders). A seeded order is a cheaper, random sample:
 
 ```swift
 for seed in 0 ..< 1000 {
@@ -98,6 +103,221 @@ for seed in 0 ..< 1000 {
   // Put the seed in the failure message: the same seed gives the same order.
 }
 ```
+
+## Check effect orders
+
+`checkEffectOrders` runs one test body again and again, each time with another order of
+the effects. It stops at the first order that breaks a rule of the body. The error shows
+the sends and the effect jobs of that run, in order.
+
+### When to use it
+
+Use it when two or more effects can be in progress at the same time, and a rule must hold
+whichever one finishes first. Examples: a save and a reload, two saves of the same item,
+a search for an old query and one for a new query.
+
+Do not use it for an ordinary test. A machine that runs one effect at a time needs only
+`TestStore`. It does not fix a flaky test: a test is flaky because something is outside
+the control of the test, and the search needs a body that does the same thing each time.
+
+### Example
+
+The editor saves each new title. The rule: the server has the last title.
+
+```swift
+import CasePaths
+import CombineFeedback
+
+protocol Books: Sendable {
+  func save(_ title: String) async
+}
+
+struct Editor: StateMachine {
+  let books: any Books
+
+  struct State: Sendable {
+    var title: String?
+  }
+
+  @CasePathable
+  enum Event: Sendable {
+    case rename(String)
+    case saved
+  }
+
+  @StateMachineBuilder<State, Event>
+  var body: some StateMachine<State, Event> {
+    Reducer<State, Event> { state, event in
+      if case let .rename(title) = event { state.title = title }
+    }
+    OnEventMerged(\.rename) { [books] title in
+      await books.save(title)
+      return .saved
+    }
+  }
+}
+```
+
+The test has a fake that keeps the data, and a rule about that data:
+
+```swift
+import CombineFeedbackTest
+import os
+import Testing
+
+final class BooksFake: Books {
+  private let books = OSAllocatedUnfairLock(initialState: [String]())
+
+  var saved: [String] { books.withLock { $0 } }
+
+  func save(_ title: String) async {
+    await suspending {
+      books.withLock { $0.append(title) }
+    }
+  }
+}
+
+@Test
+func theServerHasTheLastTitle() throws {
+  try checkEffectOrders(.reorderings(upTo: 2)) { run in
+    let books = BooksFake()                       // new data for each run
+    let store = TestStore(
+      initial: Editor.State(),
+      machine: Editor(books: books),
+      effects: run.effects                        // the search controls this executor
+    )
+
+    store.send(.rename("Dune"))
+    store.send(.rename("Dune Messiah"))
+    store.runCurrent()
+
+    try run.check(books.saved.last == "Dune Messiah", "the server has an old title")
+  }
+}
+```
+
+This test fails. In the order that `TestStore` uses by default, the saves arrive in
+order. In another order, the second save arrives first, and the old title wins. The
+correction is to save one title at a time:
+
+```swift
+OnChangeConflated(of: \.title) { [books] title in
+  await books.save(title)
+  return .saved
+}
+```
+
+The test then passes: no order with two reorderings or fewer breaks the rule.
+
+### Use a fake with data, not a fixed answer
+
+A rule about effect order usually needs a fake that keeps data, for example an array
+of books that `save` changes and `load` reads. A mock with fixed answers is not enough:
+a fixed answer is the same for an old read and for a new read, so the test cannot tell a
+stale result from a correct one. When the calls do not depend on each other, a plain stub
+is enough.
+
+The fake must also suspend. The search changes the order only where an effect suspends.
+A double that answers at once runs "read, then write" as one step, so **the test passes
+and misses the race**. There are two ways to add the pauses.
+
+A handwritten fake wraps each piece of work in `suspending`, as `BooksFake` above does.
+`suspending` calls `Task.yield()` before and after the work, also after work that throws.
+
+A [Mockable](https://github.com/Kolos65/Mockable) mock gets the pauses from a wrapper.
+Put `@Suspending` on the protocol, in the module that declares it:
+
+```swift
+import CombineFeedbackMacros
+import Mockable
+
+@Mockable
+@Suspending
+protocol Books: Sendable {
+  func save(_ title: String) async
+}
+```
+
+The macro writes `SuspendingBooks`. In the body of the test, give the mock its data, and
+pass the wrapper to the machine:
+
+```swift
+let books = OSAllocatedUnfairLock(initialState: [String]())
+let mock = MockBooks()
+given(mock).save(.any).willProduce { title in
+  books.withLock { $0.append(title) }
+}
+let machine = Editor(books: SuspendingBooks(mock))
+// ... send, runCurrent, then:
+try run.check(books.withLock { $0.last } == "Dune Messiah", "the server has an old title")
+```
+
+The module that declares the protocol depends on the `CombineFeedbackMacros` product.
+The wrapper exists only with the compilation condition `MOCKING`, as the mock does:
+
+```swift
+.target(
+  name: "MyFeature",
+  dependencies: [
+    .product(name: "CombineFeedbackMacros", package: "CombineFeedback"),
+  ],
+  swiftSettings: [.define("MOCKING", .when(configuration: .debug))]
+)
+```
+
+`@Suspending` supports protocols with `async` and synchronous methods, and with `get`
+and `get set` properties. It gives an error for actor and `@objc` protocols, static
+members, associated types, initializers, subscripts, `async` or throwing properties,
+`Self` requirements, and variadic, `@autoclosure`, or parameter pack parameters. A macro
+does not see the requirements that a protocol inherits from another protocol, so the
+wrapper of such a protocol does not compile.
+
+### What the search does
+
+- The first run is the order of an ordinary `TestStore`.
+- A run has a choice when `runCurrent()` has two or more ready jobs. The default is the
+  oldest job.
+- A run also has a choice when the test calls `send` while jobs are ready. The default is
+  to send the event now. The other choices run a ready job first. The sent event still
+  reduces before `send` returns.
+- Each choice that is not the default is one reordering. The search does all runs with
+  no reordering first, then all runs with one, and so on. So the failure that it reports
+  has the fewest reorderings.
+- `.reorderings(upTo: n)` checks the orders with at most `n` reorderings. `.every` has no
+  bound. Start with `.reorderings(upTo: 2)`: the number of orders grows very fast.
+- Several test stores in one body can use `run.effects`.
+- An `async` body works too: `try await checkEffectOrders(...) { run in ... }`.
+
+The search throws an `EffectOrderFailure` when:
+
+- `run.check` fails, also when the body catches the error;
+- the body throws an error (the `CancellationError` of a cancelled test passes through);
+- it reaches `limit` (10 000 runs by default) and has orders left, so it did not check
+  every order;
+- the body has one order only, so nothing competes. Usually a double does not suspend:
+  use `suspending` or `@Suspending`;
+- two runs offer different choices for the same steps, so the body is not deterministic;
+- a run does not go idle.
+
+### Limits
+
+- A pass means that the orders in the coverage keep the rule, for this body. It says
+  nothing about other events, other data, or more reorderings.
+- The search checks a rule only where the body calls `run.check`.
+- The search changes only the order of effect jobs and sends. It does not choose what a
+  fake answers, or how far a test clock advances.
+- `TestEffectExecutor` cannot see work that leaves it (see
+  [What `TestStore` does not support](#what-teststore-does-not-support)).
+- A method that returns a stream and is not `async` gets no pauses, from `suspending` or
+  from `@Suspending`. Put the pauses in the stream of the fake.
+- `suspending` does not keep a typed error. In a fake method with `throws(Failure)`, call
+  `await Task.yield()` before and after the work, also after it throws.
+- A Mockable call without a stub can stop the test process with `fatalError`. No failure
+  of the search appears then.
+- The body must be deterministic. Make the fakes and the store inside the body, and do
+  not use real time.
+- A job that never suspends, or a synchronous feedback cycle inside `send`, still hangs
+  the test.
 
 ## What `TestStore` does not support
 

@@ -27,6 +27,10 @@ Primitives to expect:
 - `store.runCurrent()`: runs every ready effect until each one waits again, and
   reduces every event they sent.
 - `store.state`: the current state.
+- `checkEffectOrders(.reorderings(upTo: 2)) { run in }`: runs the body once for each
+  effect order. Pass `run.effects` to each `TestStore`, and check with `run.check`.
+- `suspending { }`: lets other effects run before and after the work of a fake.
+- `@Suspending`: from the separate product `CombineFeedbackMacros`.
 - `Reducer` is `public` with `callAsFunction`, so a reducer exposed as a property
   can be invoked directly and synchronously in a test.
 
@@ -68,6 +72,75 @@ func fetchNextLoadsMovies() {
 
 The example injects the double through the initializer. Use `@Dependency` or another
 mechanism instead when the app resolves dependencies that way.
+
+## Effect Order Checks
+
+### How To Write One
+
+```swift
+@Test
+func deletedBookStaysDeleted() throws {
+  try checkEffectOrders(.reorderings(upTo: 2)) { run in
+    let books = BooksFake(books: ["Dune"])        // new data for each run
+    let store = TestStore(
+      initial: Shelf.State(),
+      machine: Shelf(books: books),
+      effects: run.effects
+    )
+
+    store.send(.delete("Dune"))
+    store.send(.refresh)
+    store.runCurrent()
+
+    try run.check(!store.state.titles.contains("Dune"), "a deleted book is shown")
+  }
+}
+```
+
+For a Mockable mock, put `@Suspending` next to `@Mockable` on the protocol, and pass
+`SuspendingBooks(mock)` to the machine. The target of the protocol depends on
+`CombineFeedbackMacros` and defines `MOCKING` in debug builds.
+
+`suspending` does not keep a typed error. In a fake method with `throws(Failure)`, call
+`await Task.yield()` before and after the work, also after it throws.
+
+### Fake Parity
+
+```swift
+// Copies `DatabaseBooks`: `delete` of an unknown title does nothing, and `all`
+// returns the titles in the order in which they were added.
+final class BooksFake: Books {
+  private let books: OSAllocatedUnfairLock<[String]>
+
+  init(books: [String]) {
+    self.books = OSAllocatedUnfairLock(initialState: books)
+  }
+
+  func delete(_ title: String) async {
+    await suspending { books.withLock { $0.removeAll { $0 == title } } }
+  }
+
+  func all() async -> [String] {
+    await suspending { books.withLock { $0 } }
+  }
+}
+
+// One contract, run against both implementations.
+func checkBooksContract(_ books: any Books) async {
+  await books.delete("Emma")
+  #expect(await books.all() == ["Dune"])
+}
+
+@Test
+func fakeKeepsTheContract() async {
+  await checkBooksContract(BooksFake(books: ["Dune"]))
+}
+
+@Test
+func databaseKeepsTheContract() async throws {
+  await checkBooksContract(try DatabaseBooks.inMemory(books: ["Dune"]))
+}
+```
 
 ## TestStore Workflow
 
