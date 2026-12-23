@@ -18,6 +18,10 @@ import CombineFeedback
 ///   event it sent has reduced.
 /// - No event reduces between two lines of synchronous test code.
 ///
+/// A test store with the executor of an ``EffectOrderRun`` is different in one way: before it
+/// sends an event, ``send(_:)`` can run ready effects, and the loop reduces their events first.
+/// ``checkEffectOrders(_:limit:_:)`` runs the test once for each such order.
+///
 /// Time is a dependency of the machine. Inject a clock, advance it in the test, then call
 /// `runCurrent()`.
 ///
@@ -38,6 +42,9 @@ public final class TestStore<State: Sendable, Event: Sendable> {
   /// `nil` only inside `deinit`, which releases the store before it runs the last tasks.
   private var held: Store<State, Event>?
 
+  /// The number of this store in a run of `checkEffectOrders`, for the trace.
+  private let number: Int
+
   /// The executor that runs this store's async effects. Nothing runs until `runCurrent()`.
   public let effects: TestEffectExecutor
 
@@ -50,7 +57,19 @@ public final class TestStore<State: Sendable, Event: Sendable> {
     effects: TestEffectExecutor = TestEffectExecutor()
   ) where M.State == State, M.Event == Event {
     self.effects = effects
-    self.held = Store(initial: initial, machine: machine, effects: effects)
+    guard let recorder = effects.recorder else {
+      self.number = 0
+      self.held = Store(initial: initial, machine: machine, effects: effects)
+      return
+    }
+    // A run of `checkEffectOrders` also records each event for its trace. The added reducer
+    // does not change the state.
+    self.number = recorder.addStore()
+    let recorded = Machine<State, Event> {
+      machine
+      Reducer<State, Event> { _, event in recorder.didReduce(event) }
+    }
+    self.held = Store(initial: initial, machine: recorded, effects: effects)
   }
 
   /// The current state of the machine.
@@ -58,8 +77,12 @@ public final class TestStore<State: Sendable, Event: Sendable> {
 
   /// Sends an event into the loop. The loop reduces the event and starts its
   /// feedbacks before `send` returns.
+  ///
+  /// In a run of ``checkEffectOrders(_:limit:_:)``, `send` can first run effects that are ready.
   public func send(_ event: Event) {
+    let isRecorded = effects.willSend(event, store: number)
     store.send(event: event)
+    if isRecorded { effects.didSend() }
   }
 
   /// Runs every ready effect until each one waits again (on a gate, a clock sleep, a stream),
@@ -82,6 +105,6 @@ public final class TestStore<State: Sendable, Event: Sendable> {
     // A weak capture instead of `weak let`, which needs Swift 6.2 (the tools version is 6.1).
     let loopIsReleased = { [weak owner = held?.loopOwner] in owner == nil }
     held = nil
-    if loopIsReleased() { effects.runCurrent() }
+    if loopIsReleased() { effects.drain() }
   }
 }

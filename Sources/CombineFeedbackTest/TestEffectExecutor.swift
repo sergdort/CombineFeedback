@@ -19,6 +19,9 @@ import Synchronization
 /// with a custom executor, or a real queue. The task resumes on this executor when that work
 /// ends, and a later `runCurrent()` runs it. A test cannot know when that work ends, so
 /// `TestStore` does not support it: keep effects on this executor.
+///
+/// The executor of an ``EffectOrderRun`` is different in one way: ``checkEffectOrders(_:limit:_:)``
+/// decides which ready job runs next, and a ``TestStore/send(_:)`` can run ready jobs first.
 public final class TestEffectExecutor: TaskExecutor, Sendable {
   /// The order in which `runCurrent()` runs the ready jobs.
   ///
@@ -49,23 +52,41 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
     }
   }
 
+  private struct Job {
+    let job: UnownedJob
+    /// The number of the job in the order in which jobs became ready, from 1.
+    let id: Int
+    /// Only an executor of a search records it.
+    let origin: EffectOrderRecorder.Origin?
+  }
+
   private struct Queue {
-    var jobs: [UnownedJob] = []
+    var jobs: [Job] = []
     var picker: Picker
+    var jobCount = 0
 
     mutating func next() -> UnownedJob? {
       guard !jobs.isEmpty else { return nil }
-      return jobs.remove(at: picker.index(below: jobs.count))
+      return jobs.remove(at: picker.index(below: jobs.count)).job
     }
   }
 
   private let queue: Mutex<Queue>
 
+  /// Not `nil` for the executor of a run of `checkEffectOrders`.
+  let recorder: EffectOrderRecorder?
+
   public init(order: Order = .fifo) {
+    recorder = nil
     switch order {
     case .fifo: queue = Mutex(Queue(picker: .fifo))
     case let .seeded(seed): queue = Mutex(Queue(picker: .seeded(SplitMix64(state: seed))))
     }
+  }
+
+  init(recorder: EffectOrderRecorder) {
+    self.recorder = recorder
+    self.queue = Mutex(Queue(picker: .fifo))
   }
 
   /// The number of jobs that wait for `runCurrent()`.
@@ -75,7 +96,11 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
 
   public func enqueue(_ job: consuming ExecutorJob) {
     let job = UnownedJob(job)
-    queue.withLock { $0.jobs.append(job) }
+    let origin = recorder?.origin()
+    queue.withLock { queue in
+      queue.jobCount += 1
+      queue.jobs.append(Job(job: job, id: queue.jobCount, origin: origin))
+    }
   }
 
   /// Runs every ready job, including jobs that those jobs queue, until no job is ready.
@@ -86,12 +111,76 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
   /// Returns the number of jobs that ran.
   @discardableResult
   public func runCurrent() -> Int {
+    if let recorder { return runChoosing(recorder) }
     var count = 0
     while let job = queue.withLock({ $0.next() }) {
       job.runSynchronously(on: asUnownedTaskExecutor())
       count += 1
     }
     return count
+  }
+
+  // MARK: - A run of `checkEffectOrders`
+
+  private var readyIDs: [Int] {
+    queue.withLock { $0.jobs.map(\.id) }
+  }
+
+  private func runChoosing(_ recorder: EffectOrderRecorder) -> Int {
+    var count = 0
+    while true {
+      let ids = readyIDs
+      guard !ids.isEmpty, recorder.takeStep() else { return count }
+      let index = ids.count == 1 ? 0 : recorder.choose(.init(kind: .run, jobs: ids))
+      runJob(at: index, recorder, reordering: index == 0 ? nil : .overtook(job: ids[0]))
+      count += 1
+    }
+  }
+
+  private func runJob(
+    at index: Int,
+    _ recorder: EffectOrderRecorder,
+    reordering: EffectOrderRecorder.Reordering?
+  ) {
+    // Only this thread removes jobs, so the index is still right.
+    let next = queue.withLock { $0.jobs.remove(at: index) }
+    recorder.beginJob(next.id, origin: next.origin!, reordering: reordering)
+    next.job.runSynchronously(on: asUnownedTaskExecutor())
+    recorder.endStep()
+  }
+
+  /// The choice point before a test store sends `event`: send now, or run a ready job first and
+  /// choose again. Returns `true` when the caller must call `didSend()` after the send.
+  func willSend(_ event: any Sendable, store: Int) -> Bool {
+    guard let recorder, !recorder.isInStep else { return false }
+    while true {
+      let ids = readyIDs
+      guard !ids.isEmpty, !recorder.isStuck else { break }
+      let option = recorder.choose(.init(kind: .send, jobs: ids))
+      guard option > 0, recorder.takeStep() else { break }
+      runJob(at: option - 1, recorder, reordering: .ranBeforeSend(event))
+    }
+    return recorder.beginSend(event, store: store)
+  }
+
+  func didSend() {
+    recorder?.endStep()
+  }
+
+  /// Runs the tasks that a released store cancelled. A search makes no choice here and records
+  /// nothing. It gives up on a task that does not end.
+  func drain() {
+    guard let recorder else {
+      runCurrent()
+      return
+    }
+    recorder.beginCleanup()
+    defer { recorder.endCleanup() }
+    var count = 0
+    while count < EffectOrderRecorder.stepLimit, let job = queue.withLock({ $0.next() }) {
+      job.runSynchronously(on: asUnownedTaskExecutor())
+      count += 1
+    }
   }
 }
 
