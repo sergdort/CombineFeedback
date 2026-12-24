@@ -1,5 +1,5 @@
-/// Runs a test body once for each order of its effects, and stops at the first order that breaks
-/// a rule.
+/// Runs a test body again and again, each time with another order of its effects, and stops at
+/// the first order that breaks a rule.
 ///
 /// ```swift
 /// try checkEffectOrders(.reorderings(upTo: 2)) { run in
@@ -11,10 +11,18 @@
 /// }
 /// ```
 ///
-/// The first run is the order of an ordinary ``TestStore``. Later runs change that order at two
-/// points: ``TestStore/runCurrent()`` runs another ready effect job first, and
-/// ``TestStore/send(_:)`` runs ready effect jobs before it sends the event. Each such change is
-/// one reordering. The search runs the orders with fewer reorderings first.
+/// The first run is the order of an ordinary ``TestStore``. Later runs change that order: an effect
+/// job or a send runs earlier or later than its turn. ``TestStore/runCurrent()`` runs another ready
+/// effect job first, or makes a job wait until no other job is ready. ``TestStore/send(_:)`` runs
+/// ready effect jobs before it sends the event. Each such change is one reordering: a job that the
+/// search makes wait can stay behind any number of steps for one reordering. The search does the
+/// runs with fewer reorderings first.
+///
+/// `runCurrent()` leaves nothing ready to run. To test a call that is still in flight after it,
+/// make the fake wait on a test clock or a gate. An effect that polls without one of them can
+/// fail as "did not go idle", because the job that it waits for can be the one that waits.
+///
+/// A pass is evidence, not proof, and only for the events and the data of `body`.
 ///
 /// `body` must make its store and its test doubles new in each run, and it must be
 /// deterministic. Its effects only take turns when they suspend: see ``suspending(isolation:_:)``.
@@ -62,17 +70,25 @@ public func checkEffectOrders(
 }
 
 /// Which orders ``checkEffectOrders(_:limit:_:)`` runs.
+///
+/// Each run is an order that the real loop can produce. The same body gives the same runs.
 public struct EffectOrderCoverage: Sendable {
   let maxReorderings: Int
 
-  /// Every order with at most `count` reorderings. `count` is at least 1. Most race bugs need
-  /// one or two.
+  /// A search budget: the runs with at most `count` reorderings. `count` is at least 1.
+  ///
+  /// A reordering runs an effect job or a send earlier or later than its turn. A job that the
+  /// search makes wait can stay behind any number of steps for one reordering.
+  ///
+  /// The budget is not a list of orders. A larger count includes the orders of a smaller count.
+  /// A later version can find more orders for the same count, and the number of runs can change.
   public static func reorderings(upTo count: Int) -> Self {
     precondition(count >= 1, "`reorderings(upTo:)` needs a count of at least 1.")
     return Self(maxReorderings: count)
   }
 
-  /// Every order. The number of runs grows very fast with the number of effects.
+  /// Every order of the effect jobs and the sends. The number of runs grows very fast with the
+  /// number of effects.
   public static var every: Self {
     Self(maxReorderings: .max)
   }
@@ -158,7 +174,13 @@ private struct EffectOrderSearch {
       script = Array(path.taken[..<branch.position]) + [branch.option]
       expected = Array(path.choices[...branch.position])
     }
-    return EffectOrderRun(recorder: EffectOrderRecorder(script: script, expected: expected))
+    let recorder = EffectOrderRecorder(
+      script: script,
+      expected: expected,
+      // Without a bound, single steps reach every order, so a hold only adds runs.
+      allowsHolds: maxReorderings < .max
+    )
+    return EffectOrderRun(recorder: recorder)
   }
 
   /// Fails the search for a bad run, and adds the branches of a good one.
@@ -176,7 +198,8 @@ private struct EffectOrderSearch {
       reasons.append(
         """
         The machine did not go idle: one run reached \(EffectOrderRecorder.stepLimit) effect jobs. \
-        An effect can start itself again, or poll without a wait on a gate or a clock.
+        An effect can start itself again, or poll without a wait on a gate or a clock. A search \
+        can make the job that a poll waits for wait without a bound.
         """
       )
     } else if let message = summary.failedCheck {
@@ -229,7 +252,7 @@ private struct EffectOrderSearch {
       throw EffectOrderFailure(
         description: """
         checkEffectOrders did not check every order: it reached the limit of \(limit) runs. \
-        No run failed, and the runs include every order with fewer than \(firstSkipped) \
+        No run failed, and the search did all runs with fewer than \(firstSkipped) \
         reordering(s). Use a smaller scenario, a smaller coverage, or a larger limit.
         """
       )

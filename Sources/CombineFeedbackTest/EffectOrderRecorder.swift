@@ -14,17 +14,24 @@ final class EffectOrderRecorder: Sendable {
     enum Kind {
       /// Send now, or run one of the ready jobs first.
       case send
-      /// Run one of the ready jobs.
+      /// Run one of the ready jobs, or hold one back.
       case run
     }
 
     var kind: Kind
     /// The ready jobs, in the order they became ready.
     var jobs: [Int]
+    /// The jobs that the run holds back until no other job is ready.
+    var held: [Int] = []
+    /// `true` when the last option is to hold back the first of `jobs`.
+    var canHold = false
 
     /// The number of options. Option 0 is the default.
     var count: Int {
-      kind == .send ? jobs.count + 1 : jobs.count
+      switch kind {
+      case .send: jobs.count + 1
+      case .run: jobs.count + (canHold ? 1 : 0)
+      }
     }
   }
 
@@ -41,6 +48,7 @@ final class EffectOrderRecorder: Sendable {
   enum Reordering: Sendable {
     case overtook(job: Int)
     case ranBeforeSend(any Sendable)
+    case heldBack
   }
 
   private struct Step: Sendable {
@@ -72,6 +80,8 @@ final class EffectOrderRecorder: Sendable {
     var hasMismatch = false
     var steps: [Step] = []
     var openStep: Int?
+    /// The held jobs that did not run yet. A run that does not go idle can end with some.
+    var held: [(job: Int, origin: Origin)] = []
     var jobsRun = 0
     var isStuck = false
     var isCleaningUp = false
@@ -83,15 +93,18 @@ final class EffectOrderRecorder: Sendable {
     }
   }
 
+  /// `true` when a choice point can hold a job back.
+  let allowsHolds: Bool
   private let script: [Int]
   private let expected: [Choice]
   private let state = Mutex(State())
 
   /// The run takes the options of `script`, then the default ones. `expected` holds the choice
   /// points that `script` was made for.
-  init(script: [Int], expected: [Choice]) {
+  init(script: [Int], expected: [Choice], allowsHolds: Bool) {
     self.script = script
     self.expected = expected
+    self.allowsHolds = allowsHolds
   }
 
   // MARK: - Choices
@@ -153,8 +166,13 @@ final class EffectOrderRecorder: Sendable {
     state.withLock { $0.openStep != nil }
   }
 
+  func hold(_ id: Int, origin: Origin) {
+    state.withLock { $0.held.append((id, origin)) }
+  }
+
   func beginJob(_ id: Int, origin: Origin, reordering: Reordering?) {
     state.withLock { state in
+      state.held.removeAll { $0.job == id }
       state.append(Step(action: .job(id, origin), reordering: reordering))
       state.openStep = state.steps.count - 1
     }
@@ -207,15 +225,28 @@ final class EffectOrderRecorder: Sendable {
     }
   }
 
-  /// The steps as text. A long trace keeps its start and its end.
+  /// The steps as text. A long trace keeps its start, its end, and each reordered step.
   var trace: String {
-    let (steps, storeCount) = state.withLock { ($0.steps, $0.storeCount) }
-    var lines = steps.enumerated().map { index, step in
-      "  \(index + 1). \(describe(step, storeCount: storeCount))"
-    }
+    let (steps, held, storeCount) = state.withLock { ($0.steps, $0.held, $0.storeCount) }
     let kept = 40
-    if lines.count > 2 * kept {
-      lines.replaceSubrange(kept..<lines.count - kept, with: ["  ... \(lines.count - 2 * kept) more steps ..."])
+    var lines: [String] = []
+    var skipped = 0
+    func flush() {
+      if skipped > 0 { lines.append("  ... \(skipped) more steps ...") }
+      skipped = 0
+    }
+    for (index, step) in steps.enumerated() {
+      if index < kept || index >= steps.count - kept || step.reordering != nil {
+        flush()
+        lines.append("  \(index + 1). \(describe(step, storeCount: storeCount))")
+      } else {
+        skipped += 1
+      }
+    }
+    flush()
+    // Each reordering shows, also for a job that the run did not reach.
+    lines += held.map { job, origin in
+      "  did not run: \(text(job: job, origin))\(text(.heldBack))"
     }
     return lines.isEmpty ? "  (none)" : lines.joined(separator: "\n")
   }
@@ -230,7 +261,7 @@ final class EffectOrderRecorder: Sendable {
       // The first event that the loop reduces in a send is the sent one.
       events = events.dropFirst()
     case let .job(id, origin):
-      line = "run effect job #\(id), ready \(origin.isInStep ? "in" : "after") step \(origin.step)"
+      line = "run \(text(job: id, origin))"
     case .other:
       line = "the loop reduced events outside a send and an effect job"
     case let .failedCheck(message):
@@ -239,15 +270,25 @@ final class EffectOrderRecorder: Sendable {
     if !events.isEmpty {
       line += " -> events: \(events.map(text).joined(separator: ", "))"
     }
-    switch step.reordering {
-    case let .overtook(job):
-      line += "  [reordered: job #\(job) was ready first]"
-    case let .ranBeforeSend(event):
-      line += "  [reordered: runs before the send of \(text(event))]"
-    case nil:
-      break
+    if let reordering = step.reordering {
+      line += text(reordering)
     }
     return line
+  }
+
+  private func text(job id: Int, _ origin: Origin) -> String {
+    "effect job #\(id), ready \(origin.isInStep ? "in" : "after") step \(origin.step)"
+  }
+
+  private func text(_ reordering: Reordering) -> String {
+    switch reordering {
+    case let .overtook(job):
+      "  [reordered: job #\(job) was ready first]"
+    case let .ranBeforeSend(event):
+      "  [reordered: runs before the send of \(text(event))]"
+    case .heldBack:
+      "  [reordered: held back until nothing else was ready]"
+    }
   }
 
   private func text(_ event: any Sendable) -> String {

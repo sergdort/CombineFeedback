@@ -21,7 +21,9 @@ import Synchronization
 /// `TestStore` does not support it: keep effects on this executor.
 ///
 /// The executor of an ``EffectOrderRun`` is different in one way: ``checkEffectOrders(_:limit:_:)``
-/// decides which ready job runs next, and a ``TestStore/send(_:)`` can run ready jobs first.
+/// decides which ready job runs next. It can also hold a ready job back until no other job is
+/// ready, and a ``TestStore/send(_:)`` can run ready jobs first. `runCurrent()` still returns only
+/// when no job is ready, the held ones included.
 public final class TestEffectExecutor: TaskExecutor, Sendable {
   /// The order in which `runCurrent()` runs the ready jobs.
   ///
@@ -62,6 +64,9 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
 
   private struct Queue {
     var jobs: [Job] = []
+    /// The jobs that a run of `checkEffectOrders` holds back, oldest first. `runCurrent()` empties
+    /// it before it returns, unless the run does not go idle.
+    var held: [Job] = []
     var picker: Picker
     var jobCount = 0
 
@@ -91,7 +96,7 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
 
   /// The number of jobs that wait for `runCurrent()`.
   public var pendingJobCount: Int {
-    queue.withLock { $0.jobs.count }
+    queue.withLock { $0.jobs.count + $0.held.count }
   }
 
   public func enqueue(_ job: consuming ExecutorJob) {
@@ -122,6 +127,9 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
 
   // MARK: - A run of `checkEffectOrders`
 
+  // Only the thread of the run removes jobs, so an index into the queue stays right after the
+  // lock is released. Other threads only append.
+
   private var readyIDs: [Int] {
     queue.withLock { $0.jobs.map(\.id) }
   }
@@ -129,21 +137,47 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
   private func runChoosing(_ recorder: EffectOrderRecorder) -> Int {
     var count = 0
     while true {
-      let ids = readyIDs
-      guard !ids.isEmpty, recorder.takeStep() else { return count }
-      let index = ids.count == 1 ? 0 : recorder.choose(.init(kind: .run, jobs: ids))
-      runJob(at: index, recorder, reordering: index == 0 ? nil : .overtook(job: ids[0]))
+      let (ready, held) = queue.withLock { ($0.jobs.map(\.id), $0.held.map(\.id)) }
+      if ready.isEmpty {
+        // Nothing else is ready, so the oldest held job runs now. This is not a choice.
+        guard !held.isEmpty, recorder.takeStep() else { return count }
+        run(queue.withLock { $0.held.removeFirst() }, recorder, reordering: .heldBack)
+      } else {
+        // With one job that waits, to hold it back changes nothing.
+        let choice = EffectOrderRecorder.Choice(
+          kind: .run,
+          jobs: ready,
+          held: held,
+          canHold: recorder.allowsHolds && ready.count + held.count >= 2
+        )
+        let option = choice.count == 1 ? 0 : recorder.choose(choice)
+        if option == ready.count {
+          hold(recorder)
+          continue
+        }
+        guard recorder.takeStep() else { return count }
+        let job = queue.withLock { $0.jobs.remove(at: option) }
+        run(job, recorder, reordering: option == 0 ? nil : .overtook(job: ready[0]))
+      }
       count += 1
     }
   }
 
-  private func runJob(
-    at index: Int,
+  /// Holds back the oldest ready job.
+  private func hold(_ recorder: EffectOrderRecorder) {
+    let job = queue.withLock { queue in
+      let job = queue.jobs.removeFirst()
+      queue.held.append(job)
+      return job
+    }
+    recorder.hold(job.id, origin: job.origin!)
+  }
+
+  private func run(
+    _ next: Job,
     _ recorder: EffectOrderRecorder,
     reordering: EffectOrderRecorder.Reordering?
   ) {
-    // Only this thread removes jobs, so the index is still right.
-    let next = queue.withLock { $0.jobs.remove(at: index) }
     recorder.beginJob(next.id, origin: next.origin!, reordering: reordering)
     next.job.runSynchronously(on: asUnownedTaskExecutor())
     recorder.endStep()
@@ -158,7 +192,8 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
       guard !ids.isEmpty, !recorder.isStuck else { break }
       let option = recorder.choose(.init(kind: .send, jobs: ids))
       guard option > 0, recorder.takeStep() else { break }
-      runJob(at: option - 1, recorder, reordering: .ranBeforeSend(event))
+      let job = queue.withLock { $0.jobs.remove(at: option - 1) }
+      run(job, recorder, reordering: .ranBeforeSend(event))
     }
     return recorder.beginSend(event, store: store)
   }
@@ -176,6 +211,12 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
     }
     recorder.beginCleanup()
     defer { recorder.endCleanup() }
+    // A run that did not go idle can leave held jobs. They go first: a job that polls can wait
+    // for one of them.
+    queue.withLock { queue in
+      queue.jobs.insert(contentsOf: queue.held, at: 0)
+      queue.held = []
+    }
     var count = 0
     while count < EffectOrderRecorder.stepLimit, let job = queue.withLock({ $0.next() }) {
       job.runSynchronously(on: asUnownedTaskExecutor())

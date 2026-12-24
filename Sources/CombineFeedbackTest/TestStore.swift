@@ -18,9 +18,11 @@ import CombineFeedback
 ///   event it sent has reduced.
 /// - No event reduces between two lines of synchronous test code.
 ///
-/// A test store with the executor of an ``EffectOrderRun`` is different in one way: before it
+/// A test store with the executor of an ``EffectOrderRun`` is different in two ways. Before it
 /// sends an event, ``send(_:)`` can run ready effects, and the loop reduces their events first.
-/// ``checkEffectOrders(_:limit:_:)`` runs the test once for each such order.
+/// And `runCurrent()` can run the ready effects in another order.
+/// ``checkEffectOrders(_:limit:_:)`` runs the test again and again with such orders. The rules
+/// above hold in each of them.
 ///
 /// Time is a dependency of the machine. Inject a clock, advance it in the test, then call
 /// `runCurrent()`.

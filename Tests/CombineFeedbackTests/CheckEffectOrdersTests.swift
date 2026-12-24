@@ -151,6 +151,122 @@ private struct FakeError: Error {}
     #expect(message.contains("with 2 reordering(s)"), "\(message)")
   }
 
+  // MARK: - A job that waits
+
+  /// The slow effect needs several jobs before it arrives. To run one of them before the quick
+  /// job costs one reordering, and the quick job is the default again at the next choice. So
+  /// single steps need one reordering for each of those jobs. To make the quick job wait costs one.
+  @Test func oneReorderingLetsASlowEffectPassAQuickOne() {
+    let message = failure { try checkEffectOrders(.reorderings(upTo: 1), slowPassesQuick) }
+
+    #expect(message.contains("the slow effect came first"), "\(message)")
+    #expect(message.contains("with 1 reordering(s)"), "\(message)")
+  }
+
+  @Test func theStepsShowTheJobThatWaited() {
+    let message = failure { try checkEffectOrders(.reorderings(upTo: 1), slowPassesQuick) }
+
+    let line = "run effect job #1, ready in step 1 -> events: item(1)"
+    #expect(
+      message.contains("\(line)  [reordered: held back until nothing else was ready]"),
+      "\(message)"
+    )
+  }
+
+  /// A long trace leaves out steps in its middle, but not the reordered ones. Here a long effect
+  /// runs before and after the two that race.
+  @Test func aLongTraceKeepsAReorderedStepInItsMiddle() {
+    let message = failure {
+      try checkEffectOrders(.reorderings(upTo: 1)) { run in
+        let store = TestStore(
+          initial: 0,
+          machine: Machine<Int, BatchEvent> {
+            Reducer<Int, BatchEvent> { state, event in
+              if case let .item(item) = event { state = state * 10 + item }
+            }
+            OnEventMerged<Int, BatchEvent, Void>(\.warmUp) {
+              for _ in 0..<50 { await Task.yield() }
+              return .item(0)
+            }
+            OnEventMerged<Int, BatchEvent, Void>(\.start) { .item(1) }
+            OnEventMerged<Int, BatchEvent, Void>(\.start) { .item(2) }
+          },
+          effects: run.effects
+        )
+        for event in [BatchEvent.warmUp, .start, .warmUp] {
+          store.send(event)
+          store.runCurrent()
+        }
+        try run.check(store.state != 210, "the second item came first")
+      }
+    }
+
+    #expect(message.contains("more steps"), "\(message)")
+    #expect(message.contains("was ready first]"), "\(message)")
+  }
+
+  @Test func noJobWaitsAfterRunCurrent() throws {
+    try checkEffectOrders(.reorderings(upTo: 2)) { run in
+      let store = TestStore(initial: 0, machine: batchMachine(), effects: run.effects)
+      store.send(.start)
+      store.runCurrent()
+      try run.check(run.effects.pendingJobCount == 0, "a job is left")
+      try run.check(store.state > 100, "an item did not arrive")
+    }
+  }
+
+  /// Three effects of one job each have six orders. Single steps reach all of them, so `every`
+  /// makes no job wait: that would only add runs.
+  @Test func everyRunsEachOrderOfThreeJobsOnce() throws {
+    var arrivals: [Int] = []
+
+    try checkEffectOrders(.every) { run in
+      let store = TestStore(initial: 0, machine: batchMachine(), effects: run.effects)
+      store.send(.start)
+      store.runCurrent()
+      arrivals.append(store.state)
+    }
+
+    #expect(arrivals.sorted() == [123, 132, 213, 231, 312, 321])
+  }
+
+  /// One effect polls for a flag that another effect sets. The order of a test store ends. A run
+  /// that makes the second effect wait does not, and its cleanup still ends both tasks.
+  @Test func anEffectThatPollsForAnotherEffectDoesNotGoIdle() {
+    var probes: [() -> Bool] = []
+
+    let message = failure {
+      try checkEffectOrders(.reorderings(upTo: 1)) { run in
+        let probe = Probe()
+        probes.append { [weak probe] in probe == nil }
+        let isSet = LockedCounter()
+        let store = TestStore(
+          initial: 0,
+          machine: Machine<Int, BatchEvent> {
+            OnEventMerged<Int, BatchEvent, Void>(\.start) {
+              // Without the check of the cancellation, the released task would never end.
+              while isSet.value == 0, !Task.isCancelled { await Task.yield() }
+              return .item(1)
+            }
+            OnEventMerged<Int, BatchEvent, Void>(\.start) {
+              _ = probe
+              _ = isSet.increment()
+              return .item(2)
+            }
+          },
+          effects: run.effects
+        )
+        store.send(.start)
+        store.runCurrent()
+      }
+    }
+
+    #expect(message.contains("did not go idle"), "\(message)")
+    #expect(message.contains("did not run: effect job #"), "\(message)")
+    #expect(message.contains("held back until nothing else was ready"), "\(message)")
+    #expect(probes.allSatisfy { $0() })
+  }
+
   // MARK: - `send` as a choice point
 
   @Test func aSendCanRunAReadyJobFirst() {
@@ -484,6 +600,7 @@ private final class Probe: Sendable {}
 
 @CasePathable
 private enum BatchEvent: Sendable {
+  case warmUp
   case start
   case item(Int)
 }
@@ -522,4 +639,26 @@ private final class BooksFake: Sendable {
   private func answer<T: Sendable>(_ work: @Sendable () -> T) async -> T {
     suspends ? await suspending { work() } : work()
   }
+}
+
+/// `.start` begins a quick effect of one job, then a slow effect that suspends five times. The
+/// rule: the slow effect does not arrive first.
+private func slowPassesQuick(_ run: EffectOrderRun) throws {
+  let store = TestStore(
+    initial: 0,
+    machine: Machine<Int, BatchEvent> {
+      Reducer<Int, BatchEvent> { state, event in
+        if case let .item(item) = event { state = state * 10 + item }
+      }
+      OnEventMerged<Int, BatchEvent, Void>(\.start) { .item(1) }
+      OnEventMerged<Int, BatchEvent, Void>(\.start) {
+        for _ in 0..<5 { await Task.yield() }
+        return .item(2)
+      }
+    },
+    effects: run.effects
+  )
+  store.send(.start)
+  store.runCurrent()
+  try run.check(store.state != 21, "the slow effect came first")
 }
