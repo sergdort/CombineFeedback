@@ -161,6 +161,7 @@ import Testing
     ("struct S {\n}", "declarations other than protocols"),
     ("protocol P: Actor {\n}", "actor protocols"),
     ("protocol P where Self: Actor {\n}", "actor protocols"),
+    ("protocol P: _Concurrency.Actor & Sendable {\n}", "actor protocols"),
   ])
   func anUnsupportedDeclarationGetsAnErrorAtTheAttribute(source: String, what: String) {
     expectError(source, what)

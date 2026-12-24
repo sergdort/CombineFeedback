@@ -38,6 +38,11 @@ public protocol Door: AnyObject, Sendable {
 }
 
 @Suspending
+protocol Window: Swift.AnyObject & Sendable {
+  func open() async
+}
+
+@Suspending
 protocol Counter {
   var count: Int { get set }
   mutating func increment() async

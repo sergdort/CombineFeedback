@@ -301,7 +301,8 @@ this:
 
 A later version can find more orders for the same count, and the number of runs can change.
 Start with `.reorderings(upTo: 2)`: the number of runs grows very fast. `.every` has no
-bound. It runs every order of the effect jobs and the sends.
+bound. It runs every order of the effect jobs and the sends. For a small body, it can need
+fewer runs than a large count.
 
 ### A call that is still in flight
 

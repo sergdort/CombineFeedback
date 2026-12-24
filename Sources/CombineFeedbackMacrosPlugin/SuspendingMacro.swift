@@ -22,10 +22,11 @@ public struct SuspendingMacro: PeerMacro {
       throw Unsupported("declarations other than protocols")
     }
 
-    let inherited =
+    let constraints =
       (proto.inheritanceClause?.inheritedTypes.map(\.type.trimmedDescription) ?? [])
       + (proto.genericWhereClause?.requirements.map(\.requirement.trimmedDescription) ?? [])
       .compactMap(selfConstraint)
+    let inherited = constraints.flatMap(typeNames)
     if inherited.contains(where: ["Actor", "AnyActor", "DistributedActor"].contains) {
       throw Unsupported("actor protocols")
     }
@@ -74,6 +75,17 @@ public struct SuspendingMacro: PeerMacro {
   private static func selfConstraint(_ requirement: String) -> String? {
     let parts = requirement.split(separator: ":").map { $0.filter { !$0.isWhitespace } }
     return parts.count == 2 && parts[0] == "Self" ? parts[1] : nil
+  }
+
+  /// `AnyObject` and `Sendable` for `Swift.AnyObject & Sendable`.
+  private static func typeNames(_ type: String) -> [String] {
+    type.split(separator: "&").map { part in
+      let name = part.filter { !$0.isWhitespace }
+      for module in ["Swift.", "_Concurrency."] where name.hasPrefix(module) {
+        return String(name.dropFirst(module.count))
+      }
+      return name
+    }
   }
 }
 
