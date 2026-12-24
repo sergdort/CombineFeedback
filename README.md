@@ -437,8 +437,9 @@ order of many: on a real executor, two effects that are ready at the same time
 can run in either order. Most tests need only this default.
 
 To check a rule that must hold in every order, for example for two effects that
-race, use `checkEffectOrders`. It runs the body of a test once for each order,
-and stops at the first order that breaks the rule:
+race, use `checkEffectOrders`. It runs the body of a test again and again, each
+time with another order of the effects, and stops at the first order that breaks
+the rule:
 
 ```swift
 try checkEffectOrders(.reorderings(upTo: 2)) { run in

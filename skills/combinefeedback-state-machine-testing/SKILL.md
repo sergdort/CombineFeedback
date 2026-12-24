@@ -60,8 +60,8 @@ Primitives to expect:
 - `runCurrent`: runs every ready effect until each one waits again, and reduces
   every event they sent. There is no `wait`, no timeout, and no polling.
 - `state`: the current state.
-- `checkEffectOrders`: runs a test body once for each order of the effects (see
-  "Effect Order Checks").
+- `checkEffectOrders`: runs a test body again and again, each time with another order
+  of the effects (see "Effect Order Checks").
 - The reducer can be exposed as a property, so a test can call it directly and
   synchronously.
 
@@ -103,17 +103,18 @@ decides when effects run, so the state it reads is always the same.
 ## Effect Order Checks
 
 A `TestStore` test shows one order of effects. `checkEffectOrders` runs the same test
-body once for each order, and stops at the first order that breaks a rule of the body.
+body again and again, each time with another order, and stops at the first order that
+breaks a rule of the body.
 
 ### When To Choose It
 
-Choose it when two or more effects can be in progress at the same time, and a rule must
-hold whichever one finishes first. Examples: a save and a reload, two saves of one item,
-two requests whose answers can arrive in either order.
+Choose it when two or more effects can overlap and change the same state: long calls,
+streams, a reload with an edit or a delete. Write one or two such tests for each machine,
+for the rules that matter. Use normal `TestStore` tests for all else.
 
 Do not choose it for:
 
-- a machine that runs one effect at a time. Use a plain `TestStore` test;
+- pure reducer logic, forms, or a machine that runs one effect at a time;
 - a flaky test. The search needs a body that does the same thing each time. Find what is
   outside the control of the test first.
 
@@ -127,6 +128,15 @@ Do not choose it for:
    the `@Suspending` wrapper for a mock.
 6. Start with a small number of reorderings, for example two.
 
+A reordering is one change of the default order: an effect job or a send runs earlier or
+later than its turn. A job that the search makes wait can stay behind any number of steps
+for one reordering. `.reorderings(upTo:)` is a search budget, not a list of orders: a later
+version can find more orders for the same count.
+
+`runCurrent` leaves nothing ready to run. To test a call that is still in flight after it,
+make the fake wait on a `TestClock` or a gate. An effect that polls without one of them
+fails as "did not go idle", because the search can make the job that it waits for wait.
+
 A rule about effect order usually needs a fake that keeps data, for example an array of
 books that `save` changes and `load` reads. A mock with fixed answers cannot tell a
 stale result from a correct one. When the calls do not depend on each other, a plain
@@ -136,7 +146,7 @@ A double that answers at once does not suspend. The search then has no order to 
 inside it, so the test can pass and miss the race. A method that returns a stream and is
 not `async` gets no pauses. A mock call without a stub can stop the test process.
 
-A pass says that the checked orders keep the rule for this body. It does not say more.
+A pass is evidence, not proof, and only for the events and the data of the body.
 
 ### Fake Parity
 

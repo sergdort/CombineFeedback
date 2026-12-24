@@ -207,7 +207,7 @@ OnChangeConflated(of: \.title) { [books] title in
 }
 ```
 
-The test then passes: no order with two reorderings or fewer breaks the rule.
+The test then passes: no run with a budget of two reorderings breaks the rule.
 
 ### Use a fake with data, not a fixed answer
 
@@ -274,19 +274,87 @@ wrapper of such a protocol does not compile.
 
 ### What the search does
 
+A **reordering** is one change of the default order: an effect job or a send runs earlier or
+later than its turn.
+
 - The first run is the order of an ordinary `TestStore`.
-- A run has a choice when `runCurrent()` has two or more ready jobs. The default is the
-  oldest job.
+- A run has a choice when `runCurrent()` has two or more jobs that wait. The default is the
+  oldest job. The search can run another ready job first. It can also make the oldest job
+  wait until no other job is ready. A job that the search makes wait can stay behind any
+  number of steps for one reordering.
 - A run also has a choice when the test calls `send` while jobs are ready. The default is
   to send the event now. The other choices run a ready job first. The sent event still
   reduces before `send` returns.
-- Each choice that is not the default is one reordering. The search does all runs with
-  no reordering first, then all runs with one, and so on. So the failure that it reports
-  has the fewest reorderings.
-- `.reorderings(upTo: n)` checks the orders with at most `n` reorderings. `.every` has no
-  bound. Start with `.reorderings(upTo: 2)`: the number of orders grows very fast.
+- The search does all runs with no reordering first, then all runs with one, and so on. So
+  the failure that it reports has the fewest reorderings that the search found.
 - Several test stores in one body can use `run.effects`.
 - An `async` body works too: `try await checkEffectOrders(...) { run in ... }`.
+
+### The number of reorderings
+
+`.reorderings(upTo: n)` is a search budget. It is not a list of orders. It promises only
+this:
+
+- each run is an order that the real loop can produce;
+- a larger count includes the orders of a smaller count;
+- the same body gives the same runs.
+
+A later version can find more orders for the same count, and the number of runs can change.
+Start with `.reorderings(upTo: 2)`: the number of runs grows very fast. `.every` has no
+bound. It runs every order of the effect jobs and the sends.
+
+### A call that is still in flight
+
+`runCurrent()` leaves nothing ready to run. A fake that only suspends with `suspending` has
+answered when `runCurrent()` returns. To test what happens while a call is in flight, make
+the fake wait on a test clock or a gate. This fake sleeps on a `TestClock` from swift-clocks:
+
+```swift
+import Clocks
+
+final class SleepingBooks: Books {
+  private let books = OSAllocatedUnfairLock(initialState: [String]())
+  let clock = TestClock()
+
+  var saved: [String] { books.withLock { $0 } }
+
+  func save(_ title: String) async {
+    try? await clock.sleep(for: .seconds(1))
+    books.withLock { $0.append(title) }
+  }
+}
+
+@Test
+func theServerGetsTheTitlesInOrder() async throws {
+  try await checkEffectOrders(.reorderings(upTo: 2)) { run in
+    let books = SleepingBooks()
+    let store = TestStore(
+      initial: Editor.State(),
+      machine: Editor(books: books),
+      effects: run.effects
+    )
+
+    store.send(.rename("Draft 1"))
+    store.runCurrent()                        // the first save is in flight
+    store.send(.rename("Draft 2"))
+    store.runCurrent()
+    await books.clock.advance(by: .seconds(1))  // the answers are ready, not delivered
+    store.send(.rename("Draft 3"))            // the search can deliver an answer first
+    for _ in 1...3 {
+      store.runCurrent()
+      await books.clock.advance(by: .seconds(1))
+    }
+
+    try run.check(
+      books.saved == books.saved.sorted() && books.saved.last == "Draft 3",
+      "the server got the titles in a wrong order"
+    )
+  }
+}
+```
+
+With `OnEventMerged`, this test fails: the second save can end before the first one. With
+`OnChangeConflated`, it passes.
 
 The search throws an `EffectOrderFailure` when:
 
@@ -301,8 +369,8 @@ The search throws an `EffectOrderFailure` when:
 
 ### Limits
 
-- A pass means that the orders in the coverage keep the rule, for this body. It says
-  nothing about other events, other data, or more reorderings.
+- A pass is evidence, not proof, and only for the events and the data of the body. No run
+  of the search broke the rule. An order that the search did not run can break it.
 - The search checks a rule only where the body calls `run.check`.
 - The search changes only the order of effect jobs and sends. It does not choose what a
   fake answers, or how far a test clock advances.
@@ -317,6 +385,8 @@ The search throws an `EffectOrderFailure` when:
   of the search appears then.
 - The body must be deterministic. Make the fakes and the store inside the body, and do
   not use real time.
+- A job that the search makes wait has no bound on that wait. So an effect that polls for
+  another effect, without a gate or a clock, fails as "did not go idle".
 - A job that never suspends, or a synchronous feedback cycle inside `send`, still hangs
   the test.
 
