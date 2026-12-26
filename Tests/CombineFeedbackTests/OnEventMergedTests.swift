@@ -61,6 +61,47 @@ final class OnEventMergedTests: XCTestCase {
     XCTAssertEqual(sawCancellation.values, [true, true])
   }
 
+  func test_sequences_run_at_the_same_time_and_every_element_is_an_event() {
+    let a = AsyncStream<LaneEvent>.makeStream()
+    let b = AsyncStream<LaneEvent>.makeStream()
+    let store = makeStore(
+      effect: OnEventMerged<LaneState, LaneEvent, String?>(\.setRequest) { request in
+        request == "a" ? a.stream : b.stream
+      }
+    )
+
+    store.send(.setRequest("a"))
+    store.send(.setRequest("b"))
+    a.continuation.yield(.response("a1"))
+    store.effects.runCurrent()
+    b.continuation.yield(.response("b1"))
+    b.continuation.finish()
+    store.effects.runCurrent()
+    a.continuation.yield(.response("a2"))
+    store.effects.runCurrent()
+
+    XCTAssertEqual(store.state.values, ["a1", "b1", "a2"], "the end of one sequence ends no other")
+  }
+
+  func test_dropping_the_store_cancels_the_running_sequences() {
+    let a = AsyncStream<LaneEvent>.makeStream()
+    let terminations = LockedArray<Bool>()
+    a.continuation.onTermination = { reason in
+      if case .cancelled = reason { terminations.append(true) } else { terminations.append(false) }
+    }
+    var store: TestStore? = makeStore(
+      effect: OnEventMerged<LaneState, LaneEvent, String?>(\.setRequest) { _ in a.stream }
+    )
+    let effects = store!.effects
+    store?.send(.setRequest("a"))
+    effects.runCurrent()
+
+    store = nil
+    effects.runCurrent()
+
+    XCTAssertEqual(terminations.values, [true])
+  }
+
   // MARK: Helpers
 
   private func asyncEffect(_ probe: EffectProbe) -> OnEventMerged<LaneState, LaneEvent, String?> {

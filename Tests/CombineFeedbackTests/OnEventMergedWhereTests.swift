@@ -83,6 +83,32 @@ final class OnEventMergedWhereTests: XCTestCase {
     XCTAssertEqual(store.state, Slots(finished: [first, second]))
   }
 
+  func test_an_event_the_reducer_rejected_builds_no_sequence() {
+    let started = LockedArray<Command>()
+    let store = TestStore(
+      initial: Slots(),
+      machine: Machine<Slots, SlotEvent> {
+        slotReducer
+        OnEventMerged(\.requested, where: { state, command in state.running[command.slot] == command.id }) {
+          command in
+          started.append(command)
+          return AsyncStream<SlotEvent> { continuation in
+            continuation.yield(.finished(command))
+            continuation.finish()
+          }
+        }
+      }
+    )
+    let first = Command(id: 1, slot: "a")
+
+    store.send(.requested(first))
+    store.send(.requested(Command(id: 2, slot: "a")))
+    store.runCurrent()
+
+    XCTAssertEqual(started.values, [first])
+    XCTAssertEqual(store.state, Slots(finished: [first]))
+  }
+
   // MARK: Helpers
 
   /// A store whose effect records each command it starts, then waits on the gate of its slot.
