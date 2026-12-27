@@ -6,7 +6,8 @@ import CasePaths
 /// command must run, and a later one must not cancel or replace an earlier one.
 ///
 /// - Every matching event starts its effect at once. No effect is cancelled or dropped.
-/// - Every effect's output is delivered, in the order the effects end.
+/// - Every effect's output is delivered, in the order the effects make it. An effect makes one
+///   event, or a sequence of events.
 /// - When the store ends, or the `IfLet` or `Scope` child that holds the feedback goes away, the
 ///   loop cancels the running effects and drops their output. The cancel is synchronous: it
 ///   happens inside the loop, before that `send` returns.
@@ -46,6 +47,28 @@ public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Pay
     feedback = .merged(
       events: Feedback.events(on: eventCasePath, where: isAccepted),
       effect: EffectRun.async(effect)
+    )
+  }
+
+  /// `effect` builds the sequence inside the effect's task. Every element is an event. The sequences
+  /// of several events run at the same time, each to its own end.
+  public init<S: AsyncSequence & Sendable>(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    _ effect: @escaping @Sendable (Payload) -> S
+  ) where S.Element == Event, S.Failure == Never {
+    feedback = .merged(events: Feedback.events(on: eventCasePath), effect: EffectRun.sequence(effect))
+  }
+
+  /// The sequence form of ``init(_:where:_:)``: an event that `isAccepted` rejects builds no
+  /// sequence.
+  public init<S: AsyncSequence & Sendable>(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    where isAccepted: @escaping @Sendable (State, Payload) -> Bool,
+    _ effect: @escaping @Sendable (Payload) -> S
+  ) where S.Element == Event, S.Failure == Never {
+    feedback = .merged(
+      events: Feedback.events(on: eventCasePath, where: isAccepted),
+      effect: EffectRun.sequence(effect)
     )
   }
 

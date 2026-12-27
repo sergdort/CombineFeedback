@@ -240,6 +240,7 @@ Every effect is an `async` closure or an `AsyncSequence`. An effect cannot throw
 | `OnChangeConflated(of:) { value async in event }` | when the projected value changes | one at a time, newest waiting value |
 | `OnEventMerged(\.case) { payload async in event }` | for each matching event | all at once, none cancelled |
 | `OnEventMerged(\.case, where: { state, payload in Bool }) { payload async in event }` | for each matching event that the predicate accepts; the predicate reads the state after the reduction | all at once, none cancelled |
+| `OnEventMerged(\.case) { payload in sequence }`, also with `where:` | same; every element is an event | all at once, none cancelled |
 | `OnStoreStart { sequence }` | once, when the feedback starts | runs until it ends or the store goes away |
 | `SideEffect { state, event async in }` | after the reducer, for real events | all at once, sends no event |
 | `SideEffect(synchronous:) { state, event in }` | same; synchronous, inside the loop | sends no event |
