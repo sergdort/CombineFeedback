@@ -1,4 +1,5 @@
 @testable import CombineFeedback
+import CombineFeedbackTest
 import Foundation
 import Synchronization
 import Testing
@@ -65,6 +66,40 @@ import Testing
     gate.send(1)
 
     #expect(reduced.values == [1])
+    box.withLock { $0 = nil }
+  }
+
+  /// The run of "a" ends while the reducer of `finish` holds the drain, so its "finished" command
+  /// waits in the queue when the loop ends. The end must drop that command: if the loop still ran
+  /// it, the lane would start a run for "b", the waiting value, after the end.
+  @Test func theEndOfTheLoopDropsTheFinishedCommandThatWaitsInTheQueue() {
+    let probe = EffectProbe()
+    let effects = TestEffectExecutor()
+    let box = Protected<Floodgate<String, String>?>(nil)
+    let gate = Floodgate<String, String>(
+      state: "a",
+      reducer: Reducer { state, event in
+        guard event == "finish", let gate = box.withLock({ $0 }) else {
+          state = event
+          return
+        }
+        probe.finish("a")
+        effects.runCurrent()
+        gate.end()
+      },
+      feedbacks: [
+        .conflated(changes: Feedback<String, String>.changes(of: { $0 })) { value, _ in await probe.run(value) }
+      ],
+      executor: effects
+    )
+    box.withLock { $0 = gate }
+    effects.runCurrent()
+
+    gate.send("b")
+    gate.send("finish")
+
+    #expect(probe.log == ["a.start", "a.end"])
+    #expect(effects.pendingJobCount == 0, "the lane must not start a run for the waiting value")
     box.withLock { $0 = nil }
   }
 
