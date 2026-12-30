@@ -92,7 +92,9 @@ private struct LaneCore<Input: Sendable, Event: Sendable>: Sendable {
   /// A closed token means the run was cancelled, maybe before its task ran.
   func perform(_ input: Input, in run: Run) async {
     if !run.token.isClosed {
-      await effect(input) { [output] in output.send($0, run.token) }
+      // An effect can keep `emit` for as long as it wants, so `emit` holds only what it needs: not
+      // the executor, and not the run.
+      await effect(input) { [send = output.send, token = run.token] in send($0, token) }
     }
   }
 

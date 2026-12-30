@@ -86,7 +86,10 @@ public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Pay
   ///
   /// `send` works after the effect returned, so the effect does not have to wait for the answer. It
   /// works from any thread, and it does not keep the store alive. When the store ends, or the
-  /// `IfLet` or `Scope` child that holds the feedback goes away, `send` does nothing.
+  /// `IfLet` or `Scope` child that holds the feedback goes away, `send` does nothing. A child that
+  /// one event replaces with another did not go away: `send` then reaches the new child.
+  // Disfavored, because a closure that takes a payload of three values apart fits this form too.
+  @_disfavoredOverload
   public init(
     _ eventCasePath: CaseKeyPath<Event, Payload>,
     _ effect: @escaping @Sendable (State, Payload, _ send: @escaping @Sendable (Event) -> Void) async -> Void

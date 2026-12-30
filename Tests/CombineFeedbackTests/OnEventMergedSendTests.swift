@@ -32,17 +32,19 @@ final class OnEventMergedSendTests: XCTestCase {
     XCTAssertEqual(store.state.values, ["b1", "a1", "a2"])
   }
 
-  func test_a_kept_send_does_not_keep_the_store_alive_and_then_does_nothing() {
+  func test_a_kept_send_keeps_neither_the_store_nor_its_executor_alive_and_then_does_nothing() {
     let answers = LockedArray<@Sendable (String) -> Void>()
     var store: TestStore? = makeStore { _, _, send in answers.append { send(.response($0)) } }
-    weak let released = store
+    let releasedStore = { [weak store] in store }
+    let releasedEffects = { [weak effects = store?.effects] in effects }
     store?.send(.setRequest("a"))
     store?.runCurrent()
     XCTAssertEqual(answers.values.count, 1)
 
     store = nil
 
-    XCTAssertNil(released)
+    XCTAssertNil(releasedStore())
+    XCTAssertNil(releasedEffects())
     answers.values[0]("late")
   }
 
