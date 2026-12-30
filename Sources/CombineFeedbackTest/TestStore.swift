@@ -31,7 +31,8 @@ import CombineFeedback
 /// It reduces events on the thread that calls `send` and `runCurrent()`. A machine whose
 /// synchronous effects need the main thread (for example `MainActor.assumeIsolated` in a
 /// synchronous `SideEffect`) must be tested from a `@MainActor` test. For `OnEventOnMain` the test
-/// store checks this: from another thread the effect does not run, and the test fails.
+/// store checks this: when the test sends from another thread, the effect does not run and the
+/// test fails.
 public final class TestStore<State: Sendable, Event: Sendable> {
   /// The underlying production store. Exposed so tests can `scope` or inspect it.
   public var store: Store<State, Event> { held! }

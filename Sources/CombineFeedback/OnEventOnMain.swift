@@ -33,7 +33,9 @@ import Foundation
 /// reduces that event before `send` returns.
 ///
 /// A test that drives its effects by hand (`TestStore`, `TestEffectExecutor`) must run on the main
-/// actor. From another thread the effect does not run, and the test fails.
+/// actor. When the test itself sends from another thread, the effect does not run and the test
+/// fails. A fake that sends from its own queue is not supported: the effect does not run either,
+/// but Swift Testing can only warn, because it does not know which test the queue belongs to.
 ///
 /// The effect must be short and must not block: it can run inside the loop. Use the `send` form of
 /// ``OnEventMerged`` when the effect has to await something.
