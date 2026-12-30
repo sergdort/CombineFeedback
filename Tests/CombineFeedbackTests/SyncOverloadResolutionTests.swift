@@ -137,3 +137,38 @@ final class SyncOverloadResolutionTests: XCTestCase {
     _ = machine._resolve()
   }
 }
+
+// MARK: - A payload of three values
+
+@CasePathable
+private enum TripleEvent: Sendable {
+  case triple(Int, String, Bool)
+  case done
+}
+
+/// `OnEventMerged` has a form whose effect takes the state, the payload, and `send`. A closure that
+/// takes a payload of three values apart also has three parameters, and must stay the payload form.
+/// The body here says nothing about the types of the values, so the call does not compile when the
+/// two forms are equal candidates.
+@MainActor
+final class TriplePayloadOverloadTests: XCTestCase {
+  func test_a_closure_that_takes_a_payload_of_three_values_apart_returns_an_event() {
+    let effect = OnEventMerged<Bool, TripleEvent, (Int, String, Bool)>(\.triple) { _, _, _ in
+      TripleEvent.done
+    }
+    let store = TestStore(
+      initial: false,
+      machine: Machine<Bool, TripleEvent> {
+        Reducer { isDone, event in
+          if case .done = event { isDone = true }
+        }
+        effect
+      }
+    )
+
+    store.send(.triple(1, "a", true))
+    store.runCurrent()
+
+    XCTAssertTrue(store.state)
+  }
+}

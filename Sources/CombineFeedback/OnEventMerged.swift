@@ -72,6 +72,34 @@ public struct OnEventMerged<State: Sendable, Event: CasePathable & Sendable, Pay
     )
   }
 
+  /// Gives the effect the state after the reduction of the event, and a `send` function for the events
+  /// it makes.
+  ///
+  /// Use it when something outside the machine reports back later, zero or more times, for example
+  /// a screen that the effect opens:
+  ///
+  /// ```swift
+  /// OnEventMerged(\.pickerTapped) { [navigation] state, _, send in
+  ///   await navigation.showPicker(state.selection) { send(.picked($0)) }
+  /// }
+  /// ```
+  ///
+  /// `send` works after the effect returned, so the effect does not have to wait for the answer. It
+  /// works from any thread, and it does not keep the store alive. When the store ends, or the
+  /// `IfLet` or `Scope` child that holds the feedback goes away, `send` does nothing. A child that
+  /// one event replaces with another did not go away: `send` then reaches the new child.
+  // Disfavored, because a closure that takes a payload of three values apart fits this form too.
+  @_disfavoredOverload
+  public init(
+    _ eventCasePath: CaseKeyPath<Event, Payload>,
+    _ effect: @escaping @Sendable (State, Payload, _ send: @escaping @Sendable (Event) -> Void) async -> Void
+  ) {
+    feedback = .merged(
+      events: Feedback.eventsWithState(on: eventCasePath),
+      effect: { input, send in await effect(input.state, input.payload, send) }
+    )
+  }
+
   public func _resolve() -> ResolvedMachine<State, Event> {
     feedback._resolve()
   }
