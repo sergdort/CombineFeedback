@@ -6,8 +6,8 @@ the Swift code for it. Headings match the headings in `SKILL.md`.
 ## Primitives
 
 Swift names for the primitives in the `SKILL.md` table: `StateMachine`, `Reducer`,
-`OnChange`, `OnEvent`, `OnChangeConflated`, `OnEventMerged`, `SideEffect`, `OnStoreStart`, `Scope`, and `IfLet`. A reducer is
-usually `(inout State, Event) -> Void`.
+`OnChange`, `OnEvent`, `OnChangeConflated`, `OnEventMerged`, `OnEventOnMain`, `SideEffect`, `OnStoreStart`, `Scope`, and `IfLet`.
+A reducer is usually `(inout State, Event) -> Void`.
 
 ## Make Impossible States Unrepresentable
 
@@ -79,6 +79,7 @@ Inline in the drain, before an idle store's `send` returns:
 | --- | --- |
 | `SideEffect(synchronous:)` | `SideEffect(synchronous: { state, event in player.stop() })` |
 | `OnChange` or `OnEvent` with a closure that returns an `Event` | `OnChange(of: \.command) { command in run(command); return .commandIssued }` |
+| `OnEventOnMain`, when the main thread reduces the event | `OnEventOnMain(\.pickerTapped) { state, _, send in showPicker { send(.picked($0)) } }` |
 
 Later, from a `Task`: every `async` closure form, the `AsyncSequence` forms, and
 `SideEffect` with an `async` closure. A new value of an `OnChange` projection cancels the
@@ -87,7 +88,8 @@ the request identity.
 
 `Store(initial:machine:)` drains on the thread that calls `send`. A machine whose
 effects call `@MainActor` code must receive every event on the main actor. A callback
-from another thread sends from that thread, and its effects run there too.
+from another thread sends from that thread, and its effects run there too. `OnEventOnMain` is
+the exception: its effect always runs on the main actor.
 
 ## Canonical Concept: Fetch
 
