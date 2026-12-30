@@ -32,6 +32,9 @@ import Foundation
 /// runs inside the loop. On the main queue the effect runs outside the loop, so an idle store
 /// reduces that event before `send` returns.
 ///
+/// A test that drives its effects by hand (`TestStore`, `TestEffectExecutor`) must run on the main
+/// actor. From another thread the effect does not run, and the test fails.
+///
 /// The effect must be short and must not block: it can run inside the loop. Use the `send` form of
 /// ``OnEventMerged`` when the effect has to await something.
 public struct OnEventOnMain<State: Sendable, Event: CasePathable & Sendable, Payload: Sendable>: StateMachine {
@@ -55,6 +58,8 @@ public struct OnEventOnMain<State: Sendable, Event: CasePathable & Sendable, Pay
           guard let input = next(state, event) else { return }
           if Thread.isMainThread {
             MainActor.assumeIsolated { effect(input.state, input.payload, send) }
+          } else if let executor = output.executor as? any ManualEffectExecutor {
+            executor.reportMainEffectOffTheMainThread()
           } else {
             DispatchQueue.main.async {
               if !token.isClosed { effect(input.state, input.payload, send) }

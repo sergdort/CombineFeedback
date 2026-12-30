@@ -1,5 +1,7 @@
 import CombineFeedback
+import CombineFeedbackTest
 import Foundation
+import Synchronization
 import Testing
 
 /// The contract of `OnEventOnMain`: the effect always runs on the main actor, at once when the main
@@ -118,12 +120,39 @@ struct OnEventOnMainTests {
     }
     done.wait()
   }
+}
 
-  private func mainQueueIsDone() async {
-    await withCheckedContinuation { continuation in
-      DispatchQueue.main.async { continuation.resume() }
+/// The suite is not on the main actor on purpose: it checks that the test store reports this mistake.
+struct OnEventOnMainOffTheMainActorTests {
+  @Test func theTestFailsAndTheEffectDoesNotRun() async {
+    let screens = OpenedCount()
+    let store = TestStore(initial: LaneState(), machine: Machine<LaneState, LaneEvent> {
+      laneReducer
+      OnEventOnMain(\.setRequest) { _, _, _ in screens.add() }
+    })
+
+    withKnownIssue {
+      store.send(.setRequest("a"))
+    } matching: { issue in
+      issue.comments.contains { $0.rawValue.contains("Mark the test or its suite `@MainActor`") }
     }
+    await mainQueueIsDone()
+
+    #expect(screens.value == 0)
+    #expect(store.state.request == "a")
   }
+}
+
+private func mainQueueIsDone() async {
+  await withCheckedContinuation { continuation in
+    DispatchQueue.main.async { continuation.resume() }
+  }
+}
+
+private final class OpenedCount: Sendable {
+  private let count = Mutex(0)
+  var value: Int { count.withLock { $0 } }
+  func add() { count.withLock { $0 += 1 } }
 }
 
 /// Opens screens and keeps the way to answer for each.

@@ -226,6 +226,6 @@ The usual causes:
   It drives the production `Store`, so anything that stays on the effect executor in
   production can be tested here. A machine whose synchronous effects need the main thread
   (for example `MainActor.assumeIsolated` in a synchronous `SideEffect`) must be tested
-  from a `@MainActor` test. The same holds for `OnEventOnMain`: from another thread its effect
-  waits for the main queue, which `runCurrent()` does not drain.
+  from a `@MainActor` test. The same holds for `OnEventOnMain`, and the test store
+  checks it: from another thread the effect does not run, and the test fails with a message.
 - To record every state, add a listener: `store.store.observe { states.append($0) }`.

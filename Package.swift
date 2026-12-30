@@ -17,6 +17,10 @@ let package = Package(
         .package(
             url: "https://github.com/pointfreeco/swift-case-paths.git",
             from: Version(1, 0, 0)
+        ),
+        .package(
+            url: "https://github.com/pointfreeco/xctest-dynamic-overlay",
+            from: Version(1, 2, 2)
         )
     ],
     targets: [
@@ -29,7 +33,10 @@ let package = Package(
         ),
         .target(
             name: "CombineFeedbackTest",
-            dependencies: ["CombineFeedback"],
+            dependencies: [
+                "CombineFeedback",
+                .product(name: "IssueReporting", package: "xctest-dynamic-overlay")
+            ],
             exclude: ["README.md"]
         ),
         .testTarget(
