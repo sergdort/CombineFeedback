@@ -71,7 +71,7 @@ private final class Run: Sendable {
 /// A lane holds its runs, and cancels them, in its own way. The core only makes the runs and
 /// runs the effect inside one.
 private struct LaneCore<Input: Sendable, Event: Sendable>: Sendable {
-  typealias Effect = @Sendable (Input, _ emit: @Sendable (Event) -> Void) async -> Void
+  typealias Effect = @Sendable (Input, _ emit: @escaping @Sendable (Event) -> Void) async -> Void
 
   let output: FeedbackOutput<Event>
   let effect: Effect
@@ -333,6 +333,14 @@ extension Feedback {
     }
   }
 
+  /// The payload of each matching event, with the state after the reduction of that event.
+  static func eventsWithState<Payload: Sendable>(
+    on casePath: CaseKeyPath<Event, Payload>
+  ) -> InputSource<State, Event, (state: State, payload: Payload)> where Event: CasePathable {
+    let casePath = AnyCasePath(casePath)
+    return { { state, event in event.flatMap(casePath.extract).map { (state, $0) } } }
+  }
+
   /// A new value cancels the running effect and starts at once. `cleared` only cancels.
   static func latest<Value: Sendable>(
     changes: @escaping ChangeSource<State, Event, Value>,
@@ -360,7 +368,7 @@ extension Feedback {
   /// Every event starts its own effect.
   static func merged<Input: Sendable>(
     events: @escaping InputSource<State, Event, Input>,
-    effect: @escaping @Sendable (Input, @Sendable (Event) -> Void) async -> Void
+    effect: @escaping @Sendable (Input, @escaping @Sendable (Event) -> Void) async -> Void
   ) -> Feedback {
     running(events) { MergedLane(output: $0, effect: effect) }
   }

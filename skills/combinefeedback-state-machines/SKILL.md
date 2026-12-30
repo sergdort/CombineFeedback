@@ -60,6 +60,7 @@ Primitives to expect:
 | Latest effect from one event type | `OnEvent` |
 | One-at-a-time effect from derived state; only the newest waiting value runs | `OnChangeConflated` |
 | Every event of one type runs its effect; none is cancelled | `OnEventMerged` |
+| Work of one event type that needs the state, and that reports back later through a callback | `OnEventMerged` with `send` |
 | Fire-and-forget work that emits no events, inline or async | `SideEffect`, `SideEffect(synchronous:)` |
 | Work that starts once, when the store starts | `OnStoreStart` |
 | Child machine routed through the parent | `Scope` |
@@ -214,6 +215,9 @@ What follows from it:
     When the reducer accepts only some commands (one at a time for each item), give the
     lane a `where:` predicate. It reads the state after the reduction, so a rejected
     command starts no effect.
+    When something outside the machine reports back later (a screen that returns a choice),
+    use the form that gives the effect the state and `send`. Do not store a request in the
+    state only to start the effect, and do not send to the store from outside.
   Any other policy needs a new named lane in the library, not a change to these lanes.
 - When a command reports back through a callback, model the wait as a state
   (`starting`, `stopping`) and leave it on the callback's event. Code after the command
