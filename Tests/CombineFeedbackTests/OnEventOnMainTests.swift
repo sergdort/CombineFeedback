@@ -108,11 +108,12 @@ struct OnEventOnMainTests {
   }
 
   /// Returns after the loop reduced the event. It blocks the main thread, so the main queue cannot run
-  /// the effect before the test looks.
+  /// the effect before the test looks. The block holds the store weakly, so a test that drops its
+  /// store ends it.
   private func sendFromAnotherThread(_ event: LaneEvent, to store: Store<LaneState, LaneEvent>) {
     let done = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async {
-      store.send(event: event)
+    DispatchQueue.global().async { [weak store] in
+      store?.send(event: event)
       done.signal()
     }
     done.wait()

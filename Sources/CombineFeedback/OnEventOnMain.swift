@@ -26,8 +26,11 @@ import Foundation
 ///
 /// `send` works until the feedback ends, also after the effect returned. It works from any thread,
 /// and it does not keep the store alive. After the end it does nothing. A child that one event
-/// replaces with another did not go away: `send` then reaches the new child. An event that the
-/// effect sends before it returns is queued and reduced after the current event.
+/// replaces with another did not go away: `send` then reaches the new child.
+///
+/// An event that the effect sends before it returns waits for the current event when the effect
+/// runs inside the loop. On the main queue the effect runs outside the loop, so an idle store
+/// reduces that event before `send` returns.
 ///
 /// The effect must be short and must not block: it can run inside the loop. Use the `send` form of
 /// ``OnEventMerged`` when the effect has to await something.
