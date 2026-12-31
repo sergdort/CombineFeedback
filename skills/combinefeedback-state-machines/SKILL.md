@@ -197,14 +197,22 @@ What follows from it:
 - Use a synchronous effect when an outside command must happen in the same turn as the
   transition (start or stop a player, finish a queue). Use a suspending effect only for
   work that really waits (network, disk, synthesis).
-- `OnChange` and `OnEvent` drop all output of an effect that they replaced or cancelled.
-  This also holds for work that ignores cancellation and for a result that already waits in
-  the queue. Do not compare a request identity in the reducer for such a result. The
-  documentation of `OnChange` states the guarantee.
-- Check in the reducer that a result is still wanted only when its lane can deliver it late:
-  `OnEventMerged` and `OnChangeConflated` cancel nothing, a callback through `send` can
-  arrive at any time, and `OnEvent` keeps its effect when an event of another type changes
-  the state. In the last case, prefer `OnChange` on the state that owns the work.
+- The suspending and sequence forms of `OnChange` and `OnEvent` drop all output of an effect
+  that they replaced or cancelled. This also holds for work that ignores cancellation and for
+  a result that already waits in the queue. Do not compare a request identity in the reducer
+  for such a result. The documentation of `OnChange` states the guarantee.
+- The guarantee covers only what the projection covers. When the state stops wanting a result
+  but the projection stays equal, the result still arrives. Put everything that the result
+  depends on in the projection.
+- Check in the reducer that a result is still wanted when its lane can deliver it late:
+  - `OnEventMerged` and `OnChangeConflated` cancel nothing.
+  - `OnStoreStart` runs until the store ends, so a stream of an outside source can report
+    something old.
+  - A callback through `send` can arrive at any time.
+  - A closure that returns an event at once has nothing to cancel. Its event can wait in the
+    queue behind an event that replaces the value.
+  - `OnEvent` keeps its effect when an event of another type changes the state. Prefer
+    `OnChange` on the state that owns the work.
 - `OnChange` and `OnEvent` are latest-wins: they cancel the replaced effect and start
   the new one at once, without waiting for the old work to end. When that work ignores
   cancellation and uses a shared resource (an engine, a player), the resource's owner
