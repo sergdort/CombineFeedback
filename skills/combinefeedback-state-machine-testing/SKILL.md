@@ -124,6 +124,10 @@ decides when effects run, so the state it reads is always the same.
   parameter type is `@Sendable`. An effect that calls it hops to the main actor, which the
   test holds, so `runCurrent()` returns with the effect still pending. Type fakes as
   `@Sendable`.
+- Test a machine with `OnEventOnMain` from a `@MainActor` test. The effect then runs inside
+  `send` or `runCurrent()`, and its fake can be `@MainActor`. Assert what the fake received,
+  then answer through the callback it got. From another thread the effect does not run, and the
+  test fails with a message. Other tests do not need `@MainActor`.
 
 ### Substitute Dependencies With Test Doubles
 

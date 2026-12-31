@@ -1,3 +1,5 @@
+import CombineFeedback
+import IssueReporting
 import Synchronization
 
 /// A serial task executor that runs nothing until the test calls `runCurrent()`.
@@ -92,6 +94,17 @@ public final class TestEffectExecutor: TaskExecutor, Sendable {
       count += 1
     }
     return count
+  }
+}
+
+extension TestEffectExecutor: ManualEffectExecutor {
+  package func reportMainEffectOffTheMainThread() {
+    reportIssue(
+      """
+      An `OnEventOnMain` effect had to run, but this test is not on the main thread. The effect \
+      did not run. Mark the test or its suite `@MainActor`.
+      """
+    )
   }
 }
 
