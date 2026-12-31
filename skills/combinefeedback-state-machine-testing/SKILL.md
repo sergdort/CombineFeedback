@@ -238,7 +238,10 @@ injected or advanced.
 Ask only questions that change what is asserted, such as:
 
 - Is "spinner before data" a real requirement (ordered waypoint) or incidental?
-- Should a stale response after cancellation be ignored, and must a test prove it?
+- Can this lane deliver a late result? The suspending and sequence forms of `OnChange` and
+  `OnEvent` drop the output of a replaced effect, and the library tests that. To prove that
+  a projection covers everything the answer depends on, let a slow fake answer late. Do not
+  send the result event by hand: the lane would never deliver it.
 - Is the debounce window itself a contract worth a time-advance test?
 
 ## Traps To Avoid
