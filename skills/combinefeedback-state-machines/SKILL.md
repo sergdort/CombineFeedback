@@ -197,9 +197,14 @@ What follows from it:
 - Use a synchronous effect when an outside command must happen in the same turn as the
   transition (start or stop a player, finish a queue). Use a suspending effect only for
   work that really waits (network, disk, synthesis).
-- Give each suspending request an identity, and make the reducer drop a result whose
-  identity is not current. Cancellation alone is not enough when the source can emit
-  after cancellation.
+- `OnChange` and `OnEvent` drop all output of an effect that they replaced or cancelled.
+  This also holds for work that ignores cancellation and for a result that already waits in
+  the queue. Do not compare a request identity in the reducer for such a result. The
+  documentation of `OnChange` states the guarantee.
+- Check in the reducer that a result is still wanted only when its lane can deliver it late:
+  `OnEventMerged` and `OnChangeConflated` cancel nothing, a callback through `send` can
+  arrive at any time, and `OnEvent` keeps its effect when an event of another type changes
+  the state. In the last case, prefer `OnChange` on the state that owns the work.
 - `OnChange` and `OnEvent` are latest-wins: they cancel the replaced effect and start
   the new one at once, without waiting for the old work to end. When that work ignores
   cancellation and uses a shared resource (an engine, a player), the resource's owner
@@ -257,9 +262,8 @@ Important modeling points:
 - `OnChange` gives latest/cancellation behavior when `request` changes or becomes
   empty.
 - `cancel` cancels by moving state to a mode whose derived request is empty.
-- Stale response handling can be added with request identity if the local effect
-  source is non-cooperative or can emit after cancellation, but do not make that
-  complexity the default V1 pattern.
+- A replaced or cancelled fetch delivers no result, so the reducer needs no check of the
+  request identity. See "Execution Order" for the lanes that can deliver a late result.
 
 ## Required Output Shape
 
@@ -326,7 +330,7 @@ Ask only questions that affect the state machine boundary or lifecycle, such as:
 - Should success data remain visible while refreshing?
 - Should cancellation return to `.idle` or preserve previous content?
 - Is pagination a separate child machine or part of the screen's domain policy?
-- Can the effect source emit after cancellation, requiring request identity?
+- Must every request run to its end, so that a result can arrive after the state moved on?
 
 ## Model-Level Traps To Avoid
 

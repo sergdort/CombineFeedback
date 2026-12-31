@@ -83,8 +83,7 @@ Inline in the drain, before an idle store's `send` returns:
 
 Later, from a `Task`: every `async` closure form, the `AsyncSequence` forms, and
 `SideEffect` with an `async` closure. A new value of an `OnChange` projection cancels the
-task it started, but a result already emitted is still reduced, so tag results with
-the request identity.
+task it started and drops its output, also a result that already waits in the queue.
 
 `Store(initial:machine:)` drains on the thread that calls `send`. A machine whose
 effects call `@MainActor` code must receive every event on the main actor. A callback
